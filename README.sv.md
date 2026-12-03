@@ -17,7 +17,21 @@ libc länkas in, X11/Wayland laddas dynamiskt.
 - Konsoles färgscheman, ljusa eller mörka menyer som följer skrivbordet
 - Engelska eller svenska (Inställningar → Språk)
 
-## Bygga och installera
+## Installera
+
+### Debian och Ubuntu
+
+På Debian 12 eller senare och Ubuntu 22.04 eller senare (x86_64) laddar du ner `.deb`-filen
+från [Releases](https://github.com/OlleHall/zemterm/releases) och installerar den:
+
+```sh
+sudo apt install ./zemterm_*_amd64.deb
+```
+
+Paketet innehåller zemterm, agenten för `--connect`, `zemtermwrap` och menyposten.
+`packaging/deb.sh` bygger det av de färdiga programfilerna.
+
+### Från källkoden
 
 zemterm behöver Rust 1.88 eller senare.
 
@@ -97,8 +111,8 @@ printf '\033]30;%s\007' "server" > /dev/tty   # fliken heter "server"
 printf '\033]30;\007' > /dev/tty             # tillbaka till automatisk titel
 ```
 
-`packaging/zemtermwrap` gör detta runt ett kommando, på samma sätt som `konsolewrap`, och
-fungerar i både zemterm och Konsole:
+`zemtermwrap` (i `packaging/`) gör detta runt ett kommando, på samma sätt som `konsolewrap`,
+och fungerar i både zemterm och Konsole:
 
 ```sh
 if [ "$KONSOLE_DBUS_SERVICE" ] || [ "$TERM_PROGRAM" = zemterm ]; then

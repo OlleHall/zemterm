@@ -366,15 +366,17 @@ pub fn local_name() -> String {
     if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { String::new() }
 }
 
-/// The local agent binary: `$ZEMTERM_AGENT`, next to zemterm, or in the build tree.
+/// The local agent binary: `$ZEMTERM_AGENT`, next to zemterm, in `../lib/zemterm`, or in the build tree.
 fn local_agent() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ZEMTERM_AGENT") {
         return Some(PathBuf::from(p));
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
+    // Next to zemterm, where a package puts it (/usr/bin/zemterm, /usr/lib/zemterm/), or in the
+    // build directory.
     let musl = format!("../{}-unknown-linux-musl/release/zemterm-agent", std::env::consts::ARCH);
-    [dir.join("zemterm-agent"), dir.join(musl)].into_iter().find(|p| p.is_file())
+    [dir.join("zemterm-agent"), dir.join("../lib/zemterm/zemterm-agent"), dir.join(musl)].into_iter().find(|p| p.is_file())
 }
 
 /// FNV-1a: names the agent version on the host, so a changed binary is uploaded again.

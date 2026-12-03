@@ -1,0 +1,60 @@
+name: Release
+
+# Pushing a tag like v0.1.0 (the version in Cargo.toml) builds the Debian/Ubuntu package and
+# publishes it as a GitHub release. Run by hand, the package is only built and tested.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    # The package needs the glibc it was built against: building on the oldest supported system
+    # makes it work on Ubuntu 22.04+ and Debian 12+.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is $GITHUB_REF_NAME, Cargo.toml has $version"; exit 1; }
+      - name: Build
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked -p zemterm-agent --target x86_64-unknown-linux-musl
+      - name: Package
+        run: packaging/deb.sh
+      - name: Install on Ubuntu 22.04 and 24.04, Debian 12 and 13
+        run: |
+          for image in ubuntu:22.04 ubuntu:24.04 debian:12 debian:13; do
+            echo "== $image"
+            docker run --rm -v "$PWD/target/debian:/deb:ro" "$image" sh -ec '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /deb/zemterm_*.deb >/dev/null
+              zemterm --version
+              test -x /usr/lib/zemterm/zemterm-agent'
+          done
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deb=$(basename target/debian/zemterm_*.deb)
+          cat > notes.md <<EOF
+          For Debian 12 or later and Ubuntu 22.04 or later (x86_64):
+
+          \`\`\`sh
+          sudo apt install ./$deb
+          \`\`\`
+
+          The package has zemterm, the agent for \`--connect\`, \`zemtermwrap\` and the menu entry.
+          EOF
+          gh release create "$GITHUB_REF_NAME" target/debian/zemterm_*.deb \
+            --title "zemterm ${GITHUB_REF_NAME#v}" --notes-file notes.md

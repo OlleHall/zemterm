@@ -17,7 +17,21 @@ is linked in, and X11/Wayland are loaded at run time.
 - Konsole's color schemes, light or dark menus that follow the desktop
 - English or Swedish (Settings → Language)
 
-## Building and installing
+## Installing
+
+### Debian and Ubuntu
+
+On Debian 12 or later and Ubuntu 22.04 or later (x86_64), download the `.deb` file from
+[Releases](https://github.com/OlleHall/zemterm/releases) and install it:
+
+```sh
+sudo apt install ./zemterm_*_amd64.deb
+```
+
+The package has zemterm, the agent for `--connect`, `zemtermwrap` and the menu entry.
+`packaging/deb.sh` builds it from the release binaries.
+
+### From source
 
 zemterm needs Rust 1.88 or later.
 
@@ -97,8 +111,8 @@ printf '\033]30;%s\007' "server" > /dev/tty   # the tab is called "server"
 printf '\033]30;\007' > /dev/tty             # back to the automatic title
 ```
 
-`packaging/zemtermwrap` does this around a command, like `konsolewrap`, and works in both zemterm
-and Konsole:
+`zemtermwrap` (in `packaging/`) does this around a command, like `konsolewrap`, and works in both
+zemterm and Konsole:
 
 ```sh
 if [ "$KONSOLE_DBUS_SERVICE" ] || [ "$TERM_PROGRAM" = zemterm ]; then
