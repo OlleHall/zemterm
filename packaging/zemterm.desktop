@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=zemterm
+GenericName=Terminal
+Comment=Fast terminal with tabs
+Comment[sv]=Snabb terminal med flikar
+GenericName[sv]=Terminal
+Exec=zemterm
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;
+StartupWMClass=zemterm

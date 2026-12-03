@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run a command with the tab named after it, like konsolewrap. Works in both zemterm and
+# Konsole. When the command is done, the tab goes back to its automatic title.
+#
+#   zemtermwrap sudo -i        ->  the tab is called "sudo -i"
+#   zemtermwrap -s ssh server  ->  the tab is called "server" (the command itself is not shown)
+
+if [ "$1" = "-s" ]; then
+    shift
+    cmd=$1
+    shift
+    title="$*"
+    set -- "$cmd" "$@"
+else
+    title="$*"
+fi
+
+if [ -n "$KONSOLE_DBUS_SESSION" ] && command -v qdbus >/dev/null 2>&1; then
+    begin() { qdbus "$KONSOLE_DBUS_SERVICE" "$KONSOLE_DBUS_SESSION" setTitle 1 "$title" >/dev/null; }
+    end() { qdbus "$KONSOLE_DBUS_SERVICE" "$KONSOLE_DBUS_SESSION" setTabTitleFormat 0 "%n %D" >/dev/null; }
+else
+    # OSC 30 = the tab's name (zemterm, Konsole). An empty title restores the automatic one.
+    begin() { printf '\033]30;%s\007' "$title" 2>/dev/null >/dev/tty; }
+    end() { printf '\033]30;\007' 2>/dev/null >/dev/tty; }
+fi
+
+# Survive Ctrl+C in the command so that the title is always restored.
+trap : INT QUIT
+begin
+"$@"
+status=$?
+end
+exit $status
