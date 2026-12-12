@@ -127,8 +127,9 @@ fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, Strin
         return Err(tr!("unknown picture format", "okänt bildformat").into());
     }
     let rgb: Vec<u8>;
-    let (pixels, color) = if rgba.chunks_exact(4).all(|p| p[3] == 255) {
-        rgb = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let (rgba_pixels, _) = rgba.as_chunks::<4>();
+    let (pixels, color) = if rgba_pixels.iter().all(|p| p[3] == 255) {
+        rgb = rgba_pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
         (&rgb[..], png::ColorType::Rgb)
     } else {
         (rgba, png::ColorType::Rgba)

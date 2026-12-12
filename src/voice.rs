@@ -189,7 +189,8 @@ fn record(cfg: &VoiceConfig, stop: &AtomicBool, pid: &Mutex<Option<u32>>, send: 
     let mut buf = [0u8; FRAME * 2];
     let mut hearing = false;
     while out.read_exact(&mut buf).is_ok() && !stop.load(Ordering::SeqCst) {
-        let frame: Vec<i16> = buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let (samples, _) = buf.as_chunks::<2>();
+        let frame: Vec<i16> = samples.iter().copied().map(i16::from_le_bytes).collect();
         let done = vad.push(&frame);
         if vad.speaking != hearing {
             hearing = vad.speaking;

@@ -50,14 +50,16 @@ impl Sender {
 
     pub fn try_send(&self, data: Vec<u8>) -> bool {
         let n = data.capacity();
-        if self
-            .queued
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(n).filter(|total| *total <= self.limit)
-            })
-            .is_err()
-        {
-            return false;
+        // Reserve the bytes atomically across all senders, including on Rust 1.88.
+        let mut used = self.queued();
+        loop {
+            if n > self.limit - used {
+                return false;
+            }
+            match self.queued.compare_exchange_weak(used, used + n, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
         }
         let packet = Packet { data, charge: n, queued: self.queued.clone() };
         self.tx.try_send(packet).is_ok()
@@ -80,6 +82,23 @@ mod tests {
         assert!(tx.try_send(vec![4, 5]));
         drop(rx);
         assert!(!tx.try_send(vec![6]));
+        assert_eq!(tx.queued(), 0);
+    }
+
+    #[test]
+    fn concurrent_senders_share_the_byte_limit() {
+        let (tx, rx) = channel(12);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    tx.try_send(vec![0; 4]);
+                });
+            }
+        });
+        assert_eq!(tx.queued(), 12);
+        assert_eq!(rx.try_iter().count(), 3);
         assert_eq!(tx.queued(), 0);
     }
 }
