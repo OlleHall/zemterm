@@ -12,7 +12,7 @@
 
 use std::io::{self, Read};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// First line from a running agent.
 pub const GREETING: &str = "ZEMTERM-AGENT";
 /// Printed by the bootstrap script when the agent is missing, followed by `uname -m`.
@@ -76,49 +76,136 @@ pub struct HostWindow {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToAgent {
     /// Start a terminal. An empty `argv` means the user's login shell, an empty `cwd` home.
-    Open { id: u32, cols: u16, rows: u16, cell_w: u16, cell_h: u16, utf8: bool, cwd: String, argv: Vec<String> },
-    Input { id: u32, data: Vec<u8> },
-    Resize { id: u32, cols: u16, rows: u16, cell_w: u16, cell_h: u16 },
-    /// Kernel line editing in UTF-8 or not (IUTF8), follows the tab's encoding.
-    Utf8 { id: u32, on: bool },
+    Open {
+        id: u32,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        encoding: String,
+        cwd: String,
+        argv: Vec<String>,
+    },
+    Input {
+        id: u32,
+        data: Vec<u8>,
+    },
+    Resize {
+        id: u32,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+    },
+    /// Update both the remote decoder and the IUTF8 line discipline.
+    Encoding {
+        id: u32,
+        name: String,
+    },
     /// The tab was closed: hang up its shell.
-    Close { id: u32 },
+    Close {
+        id: u32,
+    },
     /// Run a command without a terminal and report its output.
-    Run { req: u32, timeout_ms: u32, argv: Vec<String> },
+    Run {
+        req: u32,
+        timeout_ms: u32,
+        argv: Vec<String>,
+    },
     /// Save a file for the programs of the tabs (see `inbox.rs`); the agent answers `Saved`.
-    Save { req: u32, name: String, data: Vec<u8> },
+    Save {
+        req: u32,
+        name: String,
+        data: Vec<u8>,
+    },
     /// First frame: the name of the client's computer and its number of scrollback lines.
-    Hello { name: String, scrollback: u32 },
+    Hello {
+        name: String,
+        scrollback: u32,
+    },
     /// Show terminal `id` here (taking it from another connection). The agent sends its
     /// picture as output. When it is gone, a login shell is started in `cwd` instead.
-    Attach { id: u32, cols: u16, rows: u16, cell_w: u16, cell_h: u16, utf8: bool, cwd: String },
+    Attach {
+        id: u32,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        encoding: String,
+        cwd: String,
+    },
     /// The window of the tab was closed: the terminal keeps running unseen.
-    Detach { id: u32 },
+    Detach {
+        id: u32,
+    },
     /// The windows shown here, after every change.
-    Layout { windows: Vec<WindowMeta> },
-    Pong { n: u32 },
+    Layout {
+        windows: Vec<WindowMeta>,
+    },
+    Pong {
+        n: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FromAgent {
-    Hello { version: u32, user: String, host: String, home: String },
-    Opened { id: u32, pid: i32 },
-    Output { id: u32, data: Vec<u8> },
-    Info { id: u32, info: ProcInfo },
+    Hello {
+        version: u32,
+        user: String,
+        host: String,
+        home: String,
+    },
+    Opened {
+        id: u32,
+        pid: i32,
+        encoding: String,
+    },
+    /// v5 agents transcode output and snapshots to UTF-8. Older agents relay raw PTY data.
+    Output {
+        id: u32,
+        data: Vec<u8>,
+        utf8: bool,
+    },
+    Info {
+        id: u32,
+        info: ProcInfo,
+    },
     /// The shell ended. `code` is `None` when it was killed by a signal; `error` tells why
     /// it could not be started.
-    Exited { id: u32, code: Option<i32>, error: String },
+    Exited {
+        id: u32,
+        code: Option<i32>,
+        error: String,
+    },
     /// No more output will come from the terminal.
-    Closed { id: u32 },
-    RunDone { req: u32, code: Option<i32>, stdout: Vec<u8>, stderr: Vec<u8> },
+    Closed {
+        id: u32,
+    },
+    RunDone {
+        req: u32,
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
     /// Where the file of `Save` was put, or why it could not be.
-    Saved { req: u32, path: String, error: String },
+    Saved {
+        req: u32,
+        path: String,
+        error: String,
+    },
     /// The windows on the host; sent after `Hello` and whenever they change.
-    State { windows: Vec<HostWindow> },
+    State {
+        windows: Vec<HostWindow>,
+    },
     /// Is the connection still there? Answered with `Pong`.
-    Ping { n: u32 },
+    Ping {
+        n: u32,
+    },
     /// The terminal is shown by another connection now, from the computer `by`.
-    Taken { id: u32, by: String },
+    Taken {
+        id: u32,
+        by: String,
+    },
 }
 
 /// What the program started by ssh tells the server when it connects: its protocol version,
@@ -267,6 +354,11 @@ impl<'a> Dec<'a> {
     pub fn str(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?).ok()
     }
+    /// v4 only sent the IUTF8 flag. Empty means an unspecified legacy encoding.
+    fn encoding(&mut self, utf8: bool) -> String {
+        self.str().unwrap_or_else(|| if utf8 { "UTF-8".into() } else { String::new() })
+    }
+
     pub fn strs(&mut self) -> Option<Vec<String>> {
         let n = self.count()?;
         (0..n).map(|_| self.str()).collect()
@@ -283,7 +375,9 @@ impl<'a> Dec<'a> {
     pub fn window(&mut self) -> Option<WindowMeta> {
         let active = self.u32()?;
         let n = self.count()?;
-        let tabs = (0..n).map(|_| Some(TabMeta { id: self.u32()?, custom: self.str()?, group: self.str()? })).collect::<Option<_>>()?;
+        let tabs = (0..n)
+            .map(|_| Some(TabMeta { id: self.u32()?, custom: self.str()?, group: self.str()? }))
+            .collect::<Option<_>>()?;
         Some(WindowMeta { tabs, active })
     }
 }
@@ -292,32 +386,34 @@ impl ToAgent {
     /// The whole frame, length included.
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            ToAgent::Open { id, cols, rows, cell_w, cell_h, utf8, cwd, argv } => Enc::new(1)
+            ToAgent::Open { id, cols, rows, cell_w, cell_h, encoding, cwd, argv } => Enc::new(1)
                 .u32(*id)
                 .u16(*cols)
                 .u16(*rows)
                 .u16(*cell_w)
                 .u16(*cell_h)
-                .u8(*utf8 as u8)
+                .u8((encoding == "UTF-8") as u8)
                 .str(cwd)
-                .strs(argv),
+                .strs(argv)
+                .str(encoding),
             ToAgent::Input { id, data } => Enc::new(2).u32(*id).bytes(data),
             ToAgent::Resize { id, cols, rows, cell_w, cell_h } => {
                 Enc::new(3).u32(*id).u16(*cols).u16(*rows).u16(*cell_w).u16(*cell_h)
             },
-            ToAgent::Utf8 { id, on } => Enc::new(4).u32(*id).u8(*on as u8),
+            ToAgent::Encoding { id, name } => Enc::new(4).u32(*id).u8((name == "UTF-8") as u8).str(name),
             ToAgent::Close { id } => Enc::new(5).u32(*id),
             ToAgent::Run { req, timeout_ms, argv } => Enc::new(6).u32(*req).u32(*timeout_ms).strs(argv),
             ToAgent::Save { req, name, data } => Enc::new(7).u32(*req).str(name).bytes(data),
             ToAgent::Hello { name, scrollback } => Enc::new(8).str(name).u32(*scrollback),
-            ToAgent::Attach { id, cols, rows, cell_w, cell_h, utf8, cwd } => Enc::new(9)
+            ToAgent::Attach { id, cols, rows, cell_w, cell_h, encoding, cwd } => Enc::new(9)
                 .u32(*id)
                 .u16(*cols)
                 .u16(*rows)
                 .u16(*cell_w)
                 .u16(*cell_h)
-                .u8(*utf8 as u8)
-                .str(cwd),
+                .u8((encoding == "UTF-8") as u8)
+                .str(cwd)
+                .str(encoding),
             ToAgent::Detach { id } => Enc::new(10).u32(*id),
             ToAgent::Layout { windows } => Enc::new(11).windows(windows),
             ToAgent::Pong { n } => Enc::new(12).u32(*n),
@@ -329,32 +425,29 @@ impl ToAgent {
     pub fn decode(body: &[u8]) -> Option<ToAgent> {
         let mut d = Dec { buf: body };
         let msg = match d.u8()? {
-            1 => ToAgent::Open {
-                id: d.u32()?,
-                cols: d.u16()?,
-                rows: d.u16()?,
-                cell_w: d.u16()?,
-                cell_h: d.u16()?,
-                utf8: d.u8()? != 0,
-                cwd: d.str()?,
-                argv: d.strs()?,
+            kind @ (1 | 9) => {
+                let id = d.u32()?;
+                let (cols, rows, cell_w, cell_h) = (d.u16()?, d.u16()?, d.u16()?, d.u16()?);
+                let utf8 = d.u8()? != 0;
+                let cwd = d.str()?;
+                if kind == 1 {
+                    let argv = d.strs()?;
+                    ToAgent::Open { id, cols, rows, cell_w, cell_h, cwd, argv, encoding: d.encoding(utf8) }
+                } else {
+                    ToAgent::Attach { id, cols, rows, cell_w, cell_h, cwd, encoding: d.encoding(utf8) }
+                }
             },
             2 => ToAgent::Input { id: d.u32()?, data: d.bytes()? },
             3 => ToAgent::Resize { id: d.u32()?, cols: d.u16()?, rows: d.u16()?, cell_w: d.u16()?, cell_h: d.u16()? },
-            4 => ToAgent::Utf8 { id: d.u32()?, on: d.u8()? != 0 },
+            4 => {
+                let id = d.u32()?;
+                let utf8 = d.u8()? != 0;
+                ToAgent::Encoding { id, name: d.encoding(utf8) }
+            },
             5 => ToAgent::Close { id: d.u32()? },
             6 => ToAgent::Run { req: d.u32()?, timeout_ms: d.u32()?, argv: d.strs()? },
             7 => ToAgent::Save { req: d.u32()?, name: d.str()?, data: d.bytes()? },
             8 => ToAgent::Hello { name: d.str()?, scrollback: d.u32()? },
-            9 => ToAgent::Attach {
-                id: d.u32()?,
-                cols: d.u16()?,
-                rows: d.u16()?,
-                cell_w: d.u16()?,
-                cell_h: d.u16()?,
-                utf8: d.u8()? != 0,
-                cwd: d.str()?,
-            },
             10 => ToAgent::Detach { id: d.u32()? },
             11 => ToAgent::Layout { windows: d.windows()? },
             12 => ToAgent::Pong { n: d.u32()? },
@@ -368,8 +461,8 @@ impl FromAgent {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             FromAgent::Hello { version, user, host, home } => Enc::new(1).u32(*version).str(user).str(host).str(home),
-            FromAgent::Opened { id, pid } => Enc::new(2).u32(*id).i32(*pid),
-            FromAgent::Output { id, data } => Enc::new(3).u32(*id).bytes(data),
+            FromAgent::Opened { id, pid, encoding } => Enc::new(2).u32(*id).i32(*pid).str(encoding),
+            FromAgent::Output { id, data, utf8 } => Enc::new(3).u32(*id).bytes(data).u8(*utf8 as u8),
             FromAgent::Info { id, info } => Enc::new(4)
                 .u32(*id)
                 .i32(info.fg_pgrp)
@@ -406,8 +499,8 @@ impl FromAgent {
         let mut d = Dec { buf: body };
         let msg = match d.u8()? {
             1 => FromAgent::Hello { version: d.u32()?, user: d.str()?, host: d.str()?, home: d.str()? },
-            2 => FromAgent::Opened { id: d.u32()?, pid: d.i32()? },
-            3 => FromAgent::Output { id: d.u32()?, data: d.bytes()? },
+            2 => FromAgent::Opened { id: d.u32()?, pid: d.i32()?, encoding: d.str().unwrap_or_default() },
+            3 => FromAgent::Output { id: d.u32()?, data: d.bytes()?, utf8: d.u8().unwrap_or(0) != 0 },
             4 => FromAgent::Info {
                 id: d.u32()?,
                 info: ProcInfo {
@@ -486,26 +579,39 @@ mod tests {
             rows: 24,
             cell_w: 9,
             cell_h: 18,
-            utf8: true,
+            encoding: "ISO-8859-1".into(),
             cwd: "/home/åsa".into(),
             argv: vec!["ssh".into(), "-t".into(), "host".into()],
         });
         roundtrip_to(ToAgent::Input { id: 1, data: b"ls\r".to_vec() });
         roundtrip_to(ToAgent::Resize { id: 1, cols: 1, rows: 2, cell_w: 3, cell_h: 4 });
-        roundtrip_to(ToAgent::Utf8 { id: 1, on: false });
+        roundtrip_to(ToAgent::Encoding { id: 1, name: "IBM437".into() });
         roundtrip_to(ToAgent::Close { id: u32::MAX });
         roundtrip_to(ToAgent::Run { req: 3, timeout_ms: 20_000, argv: vec![] });
         roundtrip_to(ToAgent::Save { req: 4, name: "bild.png".into(), data: vec![0x89, b'P', 0] });
         roundtrip_to(ToAgent::Hello { name: "laptop".into(), scrollback: 10_000 });
-        roundtrip_to(ToAgent::Attach { id: 9, cols: 80, rows: 24, cell_w: 9, cell_h: 18, utf8: true, cwd: "~/a".into() });
+        roundtrip_to(ToAgent::Attach {
+            id: 9,
+            cols: 80,
+            rows: 24,
+            cell_w: 9,
+            cell_h: 18,
+            encoding: "ISO-8859-1".into(),
+            cwd: "~/a".into(),
+        });
         roundtrip_to(ToAgent::Detach { id: 9 });
         let tab = |id: u32| TabMeta { id, custom: format!("namn {id}"), group: String::new() };
         let windows = vec![WindowMeta { tabs: vec![tab(1), tab(7)], active: 1 }, WindowMeta::default()];
         roundtrip_to(ToAgent::Layout { windows: windows.clone() });
         roundtrip_to(ToAgent::Pong { n: 3 });
-        roundtrip_from(FromAgent::Hello { version: VERSION, user: "me".into(), host: "janeway".into(), home: "/home/me".into() });
-        roundtrip_from(FromAgent::Opened { id: 1, pid: -5 });
-        roundtrip_from(FromAgent::Output { id: 1, data: vec![0, 255, 27] });
+        roundtrip_from(FromAgent::Hello {
+            version: VERSION,
+            user: "me".into(),
+            host: "janeway".into(),
+            home: "/home/me".into(),
+        });
+        roundtrip_from(FromAgent::Opened { id: 1, pid: -5, encoding: "UTF-8".into() });
+        roundtrip_from(FromAgent::Output { id: 1, data: vec![0, 255, 27], utf8: true });
         roundtrip_from(FromAgent::Info {
             id: 2,
             info: ProcInfo {
@@ -521,7 +627,11 @@ mod tests {
         roundtrip_from(FromAgent::Exited { id: 1, code: Some(-1), error: String::new() });
         roundtrip_from(FromAgent::Closed { id: 4 });
         roundtrip_from(FromAgent::RunDone { req: 1, code: Some(0), stdout: b"x".to_vec(), stderr: vec![] });
-        roundtrip_from(FromAgent::Saved { req: 4, path: "/home/me/.cache/zemterm/files/image.png".into(), error: String::new() });
+        roundtrip_from(FromAgent::Saved {
+            req: 4,
+            path: "/home/me/.cache/zemterm/files/image.png".into(),
+            error: String::new(),
+        });
         let host = |owner, layout| HostWindow { owner, layout, titles: vec!["~ : bash".into()] };
         roundtrip_from(FromAgent::State {
             windows: vec![
@@ -540,6 +650,14 @@ mod tests {
             lang: "sv".into(),
         };
         assert_eq!(AttachHello::decode(&read_frame(&mut &hello.encode()[..]).unwrap().unwrap()), Some(hello));
+    }
+
+    #[test]
+    fn reads_v4_frames() {
+        let open = Enc::new(1).u32(8).u16(80).u16(24).u16(8).u16(16).u8(1).str("").strs(&[]).finish();
+        assert!(matches!(ToAgent::decode(&open[4..]), Some(ToAgent::Open { encoding, .. }) if encoding == "UTF-8"));
+        let output = Enc::new(3).u32(8).bytes(&[0xe5]).finish();
+        assert!(matches!(FromAgent::decode(&output[4..]), Some(FromAgent::Output { utf8: false, .. })));
     }
 
     #[test]

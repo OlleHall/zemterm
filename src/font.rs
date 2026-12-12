@@ -1,12 +1,12 @@
 //! Font discovery (fontdb), glyph rasterization (swash) and glyph caching.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::process::Command;
 use std::rc::Rc;
 use std::thread;
 
-use fontdb::{Database, Family, Query, Stretch, Style as FStyle, Weight, ID};
+use fontdb::{Database, Family, ID, Query, Stretch, Style as FStyle, Weight};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
@@ -79,12 +79,42 @@ pub struct FontSet {
     pub underline_pos: i32,
     pub underline_thickness: i32,
     pub strike_pos: i32,
-    glyphs: HashMap<(char, u8), Option<Rc<Glyph>>>,
 }
 
 pub type SetId = usize;
 
+// One budget across all sizes and font families. Missing glyphs count too.
+const MAX_GLYPHS: usize = 32_768;
+const MAX_BITMAP_BYTES: usize = 32 << 20;
+type GlyphKey = (SetId, char, u8);
+
+#[derive(Default)]
+struct GlyphCache {
+    entries: HashMap<GlyphKey, Option<Rc<Glyph>>>,
+    order: VecDeque<GlyphKey>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    /// Called only on a cache miss. Eviction in insertion order keeps hits cheap.
+    fn insert(&mut self, key: GlyphKey, glyph: Option<Rc<Glyph>>) {
+        let size = |g: &Option<Rc<Glyph>>| g.as_ref().map_or(0, |g| g.data.capacity());
+        let bytes = size(&glyph);
+        if bytes > MAX_BITMAP_BYTES {
+            return;
+        }
+        while self.order.len() >= MAX_GLYPHS || self.bytes + bytes > MAX_BITMAP_BYTES {
+            let oldest = self.order.pop_front().unwrap();
+            self.bytes -= size(&self.entries.remove(&oldest).unwrap());
+        }
+        self.bytes += bytes;
+        self.order.push_back(key);
+        self.entries.insert(key, glyph);
+    }
+}
+
 pub struct FontLibrary {
+    glyphs: GlyphCache,
     db: Database,
     faces: HashMap<ID, Rc<Face>>,
     sets: Vec<FontSet>,
@@ -149,6 +179,7 @@ impl FontLibrary {
         }
 
         let mut lib = FontLibrary {
+            glyphs: GlyphCache::default(),
             db,
             faces: HashMap::new(),
             sets: Vec::new(),
@@ -177,10 +208,8 @@ impl FontLibrary {
         lib.ui_family =
             pick(&lib, fc_sans.join().ok().flatten(), &["Noto Sans", "DejaVu Sans", "Liberation Sans", "Cantarell"]);
 
-        lib.fallback_order = FALLBACKS
-            .iter()
-            .filter_map(|name| lib.query(name, false, false).map(|(id, _, _)| id))
-            .collect();
+        lib.fallback_order =
+            FALLBACKS.iter().filter_map(|name| lib.query(name, false, false).map(|(id, _, _)| id)).collect();
         lib
     }
 
@@ -336,7 +365,6 @@ impl FontLibrary {
             underline_pos: ul,
             underline_thickness: thickness,
             strike_pos: baseline - strike_off.round() as i32,
-            glyphs: HashMap::new(),
         }
     }
 
@@ -353,11 +381,8 @@ impl FontLibrary {
         }
         if found.is_none() {
             // Scan everything (without copying font data), preferring regular faces.
-            let mut candidates: Vec<(bool, ID)> = self
-                .db
-                .faces()
-                .map(|f| (!(f.style == FStyle::Normal && f.weight == Weight::NORMAL), f.id))
-                .collect();
+            let mut candidates: Vec<(bool, ID)> =
+                self.db.faces().map(|f| (!(f.style == FStyle::Normal && f.weight == Weight::NORMAL), f.id)).collect();
             candidates.sort_by_key(|c| c.0);
             for (_, id) in candidates {
                 let has = self
@@ -372,14 +397,17 @@ impl FontLibrary {
                 }
             }
         }
+        if self.fallback_cache.len() >= MAX_GLYPHS {
+            self.fallback_cache.clear();
+        }
         self.fallback_cache.insert(c, found);
         found
     }
 
     /// Rasterized glyph for a character in a set (with font fallback).
     pub fn glyph(&mut self, set: SetId, c: char, style: u8) -> Option<Rc<Glyph>> {
-        let key = (c, style & 3);
-        if let Some(g) = self.sets[set].glyphs.get(&key) {
+        let key = (set, c, style & 3);
+        if let Some(g) = self.glyphs.entries.get(&key) {
             return g.clone();
         }
         let px = self.sets[set].px;
@@ -400,15 +428,14 @@ impl FontLibrary {
                         (face, gid, style & BOLD != 0 && !vb, style & ITALIC != 0, vb)
                     },
                     None => {
-                        self.sets[set].glyphs.insert(key, None);
+                        self.glyphs.insert(key, None);
                         return None;
                     },
                 }
             }
         };
-        let glyph = rasterize(&mut self.scaler, &face, gid, px, synth_bold, synth_italic, var_bold)
-            .map(Rc::new);
-        self.sets[set].glyphs.insert(key, glyph.clone());
+        let glyph = rasterize(&mut self.scaler, &face, gid, px, synth_bold, synth_italic, var_bold).map(Rc::new);
+        self.glyphs.insert(key, glyph.clone());
         glyph
     }
 }
@@ -425,8 +452,7 @@ fn rasterize(
     let font = face.font_ref();
     let builder = ctx.builder(font).size(px).hint(true);
     let mut scaler = if var_bold { builder.variations([("wght", 700.0f32)]).build() } else { builder.build() };
-    let mut render =
-        Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
+    let mut render = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
     render.format(Format::Alpha);
     if synth_bold {
         render.embolden((px / 28.0).max(0.6));
@@ -446,4 +472,27 @@ fn rasterize(
         return Some(empty);
     }
     Some(Glyph { left: p.left, top: p.top, width: p.width, height: p.height, color, data: image.data, advance })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_bounds_span_font_sets_and_misses() {
+        let mut cache = GlyphCache::default();
+        for set in 0..=MAX_GLYPHS {
+            cache.insert((set, 'x', 0), None);
+        }
+        assert_eq!(cache.entries.len(), MAX_GLYPHS);
+        assert!(!cache.entries.contains_key(&(0, 'x', 0)));
+        let glyph =
+            Rc::new(Glyph { left: 0, top: 0, width: 1, height: 1, color: false, advance: 1.0, data: vec![0; 1 << 20] });
+        for i in 0..40 {
+            cache.insert((i, 'y', 0), Some(glyph.clone()));
+        }
+        assert_eq!(cache.bytes, MAX_BITMAP_BYTES);
+        assert!(!cache.entries.contains_key(&(0, 'y', 0)));
+        assert!(cache.entries.contains_key(&(39, 'y', 0)));
+    }
 }

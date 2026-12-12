@@ -38,11 +38,7 @@ pub fn is_known(name: &str) -> bool {
 
 /// Return the canonical spelling of an encoding name from [`GROUPS`].
 pub fn canonical(name: &str) -> Option<&'static str> {
-    GROUPS
-        .iter()
-        .flat_map(|(_, _, names)| names.iter())
-        .find(|n| n.eq_ignore_ascii_case(name.trim()))
-        .copied()
+    GROUPS.iter().flat_map(|(_, _, names)| names.iter()).find(|n| n.eq_ignore_ascii_case(name.trim())).copied()
 }
 
 /// Upper half (0x80..=0xFF) of code page 437.
@@ -71,7 +67,7 @@ impl Codec {
         let name = canonical(name).unwrap_or("UTF-8");
         let imp = match name {
             "UTF-8" => Imp::Utf8,
-            "ISO-8859-1" => table_imp(|b| char::from(b)),
+            "ISO-8859-1" => table_imp(char::from),
             "IBM437" => table_from_high(CP437_HIGH),
             "IBM850" => table_from_high(CP850_HIGH),
             _ => match Encoding::for_label(name.as_bytes()) {
@@ -118,9 +114,8 @@ impl Codec {
                 }
             },
             Imp::Stream { decoder, .. } => {
-                let mut text = String::with_capacity(
-                    decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len() * 3),
-                );
+                let mut text =
+                    String::with_capacity(decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len() * 3));
                 let _ = decoder.decode_to_string(input, &mut text, false);
                 out.extend_from_slice(text.as_bytes());
             },
@@ -144,8 +139,7 @@ impl Codec {
                         .max_buffer_length_from_utf8_without_replacement(src.len())
                         .unwrap_or(src.len() * 4 + 16);
                     out.reserve(need);
-                    let (result, read) =
-                        encoder.encode_from_utf8_to_vec_without_replacement(src, &mut out, true);
+                    let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(src, &mut out, true);
                     src = &src[read..];
                     match result {
                         EncoderResult::InputEmpty => break,

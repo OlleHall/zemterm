@@ -18,7 +18,8 @@ fn cgroup(pid: u32) -> Option<String> {
 
 /// `pid` is in the scope of a login session (`…/session-N.scope`).
 pub fn in_login(pid: u32) -> bool {
-    cgroup(pid).is_some_and(|c| c.rsplit('/').next().is_some_and(|u| u.starts_with("session-") && u.ends_with(".scope")))
+    cgroup(pid)
+        .is_some_and(|c| c.rsplit('/').next().is_some_and(|u| u.starts_with("session-") && u.ends_with(".scope")))
 }
 
 /// Move `pid` and its descendants in the same cgroup to a scope of their own; its name.

@@ -86,7 +86,8 @@ pub fn tab_command(host: &RemoteHost, target: &Target) -> Vec<String> {
 /// A tab of a `--connect` host that can not use the agent: plain ssh, with the command (if
 /// any) run on the host.
 pub fn plain_command(host: &RemoteHost, command: Option<&[String]>) -> Vec<String> {
-    let remote = command.filter(|c| !c.is_empty()).map(|c| c.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
+    let remote =
+        command.filter(|c| !c.is_empty()).map(|c| c.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
     let mut cmd = ssh(host, if remote.is_some() { &["-t"] } else { &[] });
     cmd.push(host.host.trim().to_string());
     cmd.extend(remote);
@@ -252,7 +253,10 @@ fn host_items(i: usize, host: &RemoteHost, cache: &Cache) -> Vec<MenuItem> {
                 MenuItem::action(format!("tmux: {}", s.name), Action::OpenRemote(i, Target::Tmux(s.name.clone())))
                     .shortcut(Some(detail))
             }));
-            items.push(MenuItem::action(tr!("New tmux Session", "Ny tmux-session"), Action::OpenRemote(i, Target::NewTmux)));
+            items.push(MenuItem::action(
+                tr!("New tmux Session", "Ny tmux-session"),
+                Action::OpenRemote(i, Target::NewTmux),
+            ));
         },
         Some(Err(e)) => {
             // Kept short so that the submenu still fits beside its parent.

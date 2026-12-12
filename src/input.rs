@@ -88,10 +88,10 @@ pub fn key_to_text(ev: &KeyEvent, mods: ModifiersState, mode: TermMode) -> Optio
         Key::Character(chars) => {
             if ctrl {
                 let mut c = chars.chars().next()?;
-                if !c.is_ascii() {
-                    if let Some(p) = physical_char(ev.physical_key) {
-                        c = p;
-                    }
+                if !c.is_ascii()
+                    && let Some(p) = physical_char(ev.physical_key)
+                {
+                    c = p;
                 }
                 if let Some(code) = ctrl_code(c) {
                     return Some(esc(&(code as char).to_string()));

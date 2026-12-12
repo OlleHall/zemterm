@@ -22,8 +22,8 @@ use crate::config::{Config, CursorShapeCfg};
 use crate::encoding::Codec;
 use crate::lang::{tr, trf};
 use crate::pty::{self, PollResult, WinSize};
-use crate::remote;
 use crate::screen::TitleScanner;
+use crate::{queue, remote};
 
 pub type SessionId = u64;
 
@@ -31,6 +31,7 @@ pub type SessionId = u64;
 pub enum UserEvent {
     /// New output is available for the session.
     Wakeup(SessionId),
+    InputFull(SessionId),
     /// An event emitted by the terminal emulator.
     Term(SessionId, TermEvent),
     /// The shell exited, with its exit code (`None` when killed by a signal).
@@ -76,14 +77,16 @@ impl Dimensions for GridSize {
 pub struct Listener {
     id: SessionId,
     proxy: EventLoopProxy<UserEvent>,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: queue::Sender,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
         match event {
             TermEvent::PtyWrite(text) => {
-                let _ = self.writer.send(text.into_bytes());
+                if !self.writer.try_send(text.into_bytes()) {
+                    let _ = self.proxy.send_event(UserEvent::InputFull(self.id));
+                }
             },
             TermEvent::Wakeup | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {},
             other => {
@@ -110,8 +113,9 @@ enum Backend {
 pub struct Session {
     pub id: SessionId,
     pub term: SharedTerm,
+    proxy: EventLoopProxy<UserEvent>,
     codec: Arc<Mutex<Codec>>,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: queue::Sender,
     backend: Backend,
     /// The number of the terminal on a `--connect` host, also after the connection broke.
     pub remote: Option<u32>,
@@ -143,6 +147,8 @@ pub struct Session {
     pub root: bool,
     /// Set for remote tabs, which can connect again after a failure.
     pub launch: Option<remote::Launch>,
+    /// Original -e arguments if the agent connection falls back to plain ssh.
+    pub initial_command: Option<Vec<String>>,
     /// The program ended and the tab was kept open to show why.
     pub held: bool,
     /// Shown instead of the automatic title, e.g. the host of a plain ssh tab.
@@ -200,12 +206,13 @@ impl Session {
     pub fn spawn(p: SpawnParams<'_>) -> io::Result<Session> {
         let SpawnParams { id, cfg, cwd, size, cell, font_family, font_size, proxy, command, agent, attach } = p;
         let command = command.filter(|c| !c.is_empty());
+        let initial_command = agent.as_ref().and_then(|_| command.clone());
         let shell: Vec<String> = cfg.shell.split_whitespace().map(str::to_string).collect();
         let codec = Codec::new(&cfg.encoding);
-        let utf8 = codec.is_utf8();
+        let encoding = codec.name();
         let codec = Arc::new(Mutex::new(codec));
 
-        let (writer, write_rx) = mpsc::channel::<Vec<u8>>();
+        let (writer, write_rx) = queue::channel(queue::PTY_LIMIT);
         let listener = Listener { id, proxy: proxy.clone(), writer: writer.clone() };
         let term = Arc::new(FairMutex::new(Term::new(term_config(cfg), &size, listener)));
         let dirty = Arc::new(AtomicBool::new(false));
@@ -217,18 +224,18 @@ impl Session {
                 let (cols, rows) = (size.cols as u16, size.rows as u16);
                 let (output, state, rid) = match attach {
                     Some(rid) => {
-                        let (output, state) = client.attach(id, rid, cols, rows, cell, utf8, cwd.as_deref());
+                        let (output, state) = client.attach(id, rid, cols, rows, cell, encoding, cwd.as_deref());
                         (output, state, rid)
                     },
                     // No command and no configured shell: the user's login shell on the host.
-                    None => client.open(id, cols, rows, cell, utf8, cwd.as_deref(), &command.unwrap_or(shell)),
+                    None => client.open(id, cols, rows, cell, encoding, cwd.as_deref(), &command.unwrap_or(shell)),
                 };
                 remote = Some(rid);
                 // Everything sent to the shell goes through here so the UI never blocks.
                 let c2 = client.clone();
                 thread::Builder::new().name(format!("agent-write-{id}")).spawn(move || {
                     for data in write_rx {
-                        c2.input(id, data);
+                        c2.input(id, data.into_bytes());
                     }
                 })?;
                 thread::Builder::new()
@@ -245,32 +252,31 @@ impl Session {
                     None if shell.is_empty() => (pty::default_shell(), Vec::new()),
                     None => (shell[0].clone(), shell[1..].to_vec()),
                 };
-                let win = WinSize {
-                    cols: size.cols as u16,
-                    rows: size.rows as u16,
-                    cell_width: cell.0,
-                    cell_height: cell.1,
-                };
+                let win =
+                    WinSize { cols: size.cols as u16, rows: size.rows as u16, cell_width: cell.0, cell_height: cell.1 };
                 let spawned = match pty::spawn(&program, &args, cwd.as_deref(), win, false) {
                     Ok(s) => s,
                     Err(err) => {
-                        eprintln!("{}", trf!(
-                            "zemterm: could not start {program}: {err}; using /bin/sh",
-                            "zemterm: kunde inte starta {program}: {err}; använder /bin/sh",
-                        ));
+                        eprintln!(
+                            "{}",
+                            trf!(
+                                "zemterm: could not start {program}: {err}; using /bin/sh",
+                                "zemterm: kunde inte starta {program}: {err}; använder /bin/sh",
+                            )
+                        );
                         pty::spawn("/bin/sh", &[], cwd.as_deref(), win, false)?
                     },
                 };
                 let pty::Spawned { master, mut child } = spawned;
                 let pid = child.id() as i32;
-                pty::set_utf8(master.as_raw_fd(), utf8);
+                pty::set_utf8(master.as_raw_fd(), encoding == "UTF-8");
                 let (cancel_rx, cancel_tx) = pty::cancel_pipe()?;
 
                 // Writer thread: everything sent to the shell goes through here so the UI never blocks.
                 let mut wfile = File::from(master.try_clone()?);
                 thread::Builder::new().name(format!("pty-write-{id}")).spawn(move || {
                     for data in write_rx {
-                        if wfile.write_all(&data).is_err() {
+                        if wfile.write_all(data.bytes()).is_err() {
                             break;
                         }
                     }
@@ -294,6 +300,7 @@ impl Session {
 
         Ok(Session {
             id,
+            proxy,
             term,
             codec,
             writer,
@@ -315,6 +322,7 @@ impl Session {
             activity: false,
             root: false,
             launch: None,
+            initial_command,
             held: false,
             lost: false,
             host_title: None,
@@ -395,7 +403,9 @@ impl Session {
         let command = self.running_command().unwrap_or_default();
         let words: Vec<String> = command.iter().take(2).map(|w| base(w)).collect();
         let script = match words.as_slice() {
-            [interpreter, script] if ["node", "bun", "deno"].iter().any(|i| interpreter.starts_with(i)) => Some(script.clone()),
+            [interpreter, script] if ["node", "bun", "deno"].iter().any(|i| interpreter.starts_with(i)) => {
+                Some(script.clone())
+            },
             _ => None,
         };
         leader.into_iter().chain(words.into_iter().take(1)).chain(script).any(|n| programs.contains(&n.as_str()))
@@ -435,8 +445,8 @@ impl Session {
 
     /// Write raw bytes to the shell.
     pub fn write_bytes(&self, data: Vec<u8>) {
-        if !data.is_empty() {
-            let _ = self.writer.send(data);
+        if !data.is_empty() && !self.writer.try_send(data) {
+            let _ = self.proxy.send_event(UserEvent::InputFull(self.id));
         }
     }
 
@@ -448,17 +458,26 @@ impl Session {
 
     /// Paste text, honouring bracketed paste mode.
     pub fn paste(&self, text: &str) {
+        self.paste_with_enter(text, false);
+    }
+
+    /// Keep a dictated command and its optional Enter together even under backpressure.
+    pub fn paste_with_enter(&self, text: &str, enter: bool) {
         if text.is_empty() {
             return;
         }
         let mode = *self.term.lock().mode();
-        if mode.contains(TermMode::BRACKETED_PASTE) {
+        let mut paste = if mode.contains(TermMode::BRACKETED_PASTE) {
             // Strip escape characters so pasted text cannot terminate the bracket early.
             let clean: String = text.chars().filter(|&c| c != '\x1b' && c != '\u{9b}').collect();
-            self.write_str(&format!("\x1b[200~{clean}\x1b[201~"));
+            format!("\x1b[200~{clean}\x1b[201~")
         } else {
-            self.write_str(&text.replace("\r\n", "\r").replace('\n', "\r"));
+            text.replace("\r\n", "\r").replace('\n', "\r")
+        };
+        if enter {
+            paste.push('\r');
         }
+        self.write_str(&paste);
         self.scroll_to_bottom();
     }
 
@@ -509,12 +528,7 @@ impl Session {
         match &self.backend {
             Backend::Local { master, .. } => pty::set_size(
                 master.as_raw_fd(),
-                WinSize {
-                    cols: size.cols as u16,
-                    rows: size.rows as u16,
-                    cell_width: cell.0,
-                    cell_height: cell.1,
-                },
+                WinSize { cols: size.cols as u16, rows: size.rows as u16, cell_width: cell.0, cell_height: cell.1 },
             ),
             Backend::Remote { client, .. } => client.resize(self.id, size.cols as u16, size.rows as u16, cell),
         }
@@ -524,11 +538,18 @@ impl Session {
         self.codec.lock().unwrap().name()
     }
 
+    pub fn restore_encoding(&mut self, name: &str, default: &str) {
+        if self.encoding() != name {
+            *self.codec.lock().unwrap() = Codec::new(name);
+            self.encoding_overridden = name != default;
+        }
+    }
+
     pub fn set_encoding(&self, name: &str) {
         let codec = Codec::new(name);
         match &self.backend {
             Backend::Local { master, .. } => pty::set_utf8(master.as_raw_fd(), codec.is_utf8()),
-            Backend::Remote { client, .. } => client.set_utf8(self.id, codec.is_utf8()),
+            Backend::Remote { client, .. } => client.set_encoding(self.id, codec.name()),
         }
         *self.codec.lock().unwrap() = codec;
     }
@@ -537,9 +558,9 @@ impl Session {
     /// `--connect` host it is a directory there.
     pub fn cwd(&self) -> Option<PathBuf> {
         match &self.backend {
-            Backend::Local { master, pid, .. } => pty::foreground_pgrp(master.as_raw_fd())
-                .and_then(pty::process_cwd)
-                .or_else(|| pty::process_cwd(*pid)),
+            Backend::Local { master, pid, .. } => {
+                pty::foreground_pgrp(master.as_raw_fd()).and_then(pty::process_cwd).or_else(|| pty::process_cwd(*pid))
+            },
             Backend::Remote { state, .. } => {
                 let info = &state.lock().unwrap().info;
                 [&info.cwd, &info.shell_cwd].into_iter().find(|d| !d.is_empty()).map(PathBuf::from)
@@ -689,9 +710,12 @@ impl Drop for Session {
 
 /// Where a reader thread gets the terminal output from.
 enum Source {
-    Local { file: File, cancel: OwnedFd },
+    Local {
+        file: File,
+        cancel: OwnedFd,
+    },
     /// Output relayed by the agent connection; ends when the sender is dropped.
-    Remote(mpsc::Receiver<Vec<u8>>),
+    Remote(mpsc::Receiver<agent::Output>),
 }
 
 fn reader_loop(
@@ -714,10 +738,9 @@ fn reader_loop(
     };
 
     loop {
-        let timeout = parser
-            .sync_timeout()
-            .sync_timeout()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let timeout =
+            parser.sync_timeout().sync_timeout().map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let mut normalized = false;
         let input: &[u8] = match &mut source {
             Source::Local { file, cancel } => {
                 let ms = timeout.map_or(-1, |t| t.as_millis() as i32);
@@ -746,7 +769,8 @@ fn reader_loop(
                 };
                 match next {
                     Ok(data) => {
-                        chunk = data;
+                        normalized = data.utf8;
+                        chunk = data.data;
                         &chunk
                     },
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -760,7 +784,7 @@ fn reader_loop(
         };
         let bytes: &[u8] = {
             let mut codec = codec.lock().unwrap();
-            if codec.is_utf8() {
+            if normalized || codec.is_utf8() {
                 input
             } else {
                 decoded.clear();

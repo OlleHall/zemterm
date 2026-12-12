@@ -21,6 +21,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::config::RemoteHost;
 use crate::lang::{self, tr, trf};
 use crate::proto::{self, FromAgent, HostWindow, ProcInfo, ToAgent, WindowMeta};
+use crate::queue;
 use crate::session::{SessionId, UserEvent};
 
 /// The host of a `--connect` process.
@@ -36,10 +37,7 @@ impl Target {
     /// ssh destination as given.
     pub fn resolve(arg: &str, hosts: &[RemoteHost]) -> Target {
         let arg = arg.trim();
-        let found = hosts
-            .iter()
-            .find(|h| h.label() == arg)
-            .or_else(|| hosts.iter().find(|h| h.host.trim() == arg));
+        let found = hosts.iter().find(|h| h.label() == arg).or_else(|| hosts.iter().find(|h| h.host.trim() == arg));
         match found {
             Some(h) => Target { label: h.label().to_string(), host: h.clone() },
             None => Target {
@@ -51,6 +49,8 @@ impl Target {
 }
 
 pub enum Event {
+    /// An existing remote terminal kept its own encoding.
+    Encoding(SessionId, String),
     /// Progress while connecting, e.g. installing the agent.
     Status(String),
     /// The windows on the host. The first one of a connection means it is up.
@@ -74,10 +74,15 @@ pub type RunResult = Result<(Option<i32>, Vec<u8>, Vec<u8>), String>;
 /// Path of a saved file on the host, or why it could not be saved.
 pub type SaveResult = Result<String, String>;
 
+pub struct Output {
+    pub data: Vec<u8>,
+    pub utf8: bool,
+}
+
 struct TermEntry {
     session: SessionId,
     /// Output for the tab's reader thread; dropped when the terminal has no more output.
-    output: Option<mpsc::Sender<Vec<u8>>>,
+    output: Option<mpsc::SyncSender<Output>>,
     state: Arc<Mutex<RemoteTerm>>,
 }
 
@@ -90,38 +95,64 @@ struct Inner {
     terms: HashMap<u32, TermEntry>,
     /// The host's number of the terminal of each tab.
     ids: HashMap<SessionId, u32>,
-    runs: HashMap<u32, mpsc::Sender<RunResult>>,
-    saves: HashMap<u32, mpsc::Sender<SaveResult>>,
+    runs: HashMap<u32, mpsc::SyncSender<RunResult>>,
+    saves: HashMap<u32, mpsc::SyncSender<SaveResult>>,
     next_req: u32,
+    next_terminal: u32,
     /// Messages for terminals wait here until `release` (see `Client::connect`).
-    held: Option<Vec<ToAgent>>,
+    held: Option<Vec<(Option<u32>, Vec<u8>)>>,
+    held_bytes: usize,
+}
+
+impl Inner {
+    /// Detached terminals and late messages can outlive their entry in terms.
+    fn allocate_terminal(&mut self) -> u32 {
+        loop {
+            self.next_terminal = self.next_terminal.wrapping_add(1);
+            if self.next_terminal != 0 && !self.terms.contains_key(&self.next_terminal) {
+                return self.next_terminal;
+            }
+        }
+    }
 }
 
 pub struct Client {
     pub generation: u64,
     label: String,
     /// Frames for the agent; written once the connection is up.
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: queue::Sender,
     inner: Arc<Mutex<Inner>>,
     proxy: EventLoopProxy<UserEvent>,
-    /// Makes numbers for new terminals.
-    ids: RandomState,
+}
+
+fn full_queue() -> String {
+    tr!("The connection queue is full", "Anslutningens kö är full").into()
 }
 
 impl Client {
     /// Start connecting in the background. Terminals can be opened right away; they start
     /// when the agent is up. With `hold`, nothing is sent for them until `release`, so that
     /// tabs opened meanwhile can give way to the windows the host still has.
-    pub fn connect(target: &Target, generation: u64, scrollback: usize, hold: bool, proxy: EventLoopProxy<UserEvent>) -> Arc<Client> {
-        let (tx, rx) = mpsc::channel();
-        let inner = Arc::new(Mutex::new(Inner { held: hold.then(Vec::new), ..Inner::default() }));
+    pub fn connect(
+        target: &Target,
+        generation: u64,
+        scrollback: usize,
+        hold: bool,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Arc<Client> {
+        let (tx, rx) = queue::channel(queue::LINK_LIMIT);
+        let inner = Arc::new(Mutex::new(Inner {
+            // Different connections start at unrelated points in the ID space.
+            next_terminal: RandomState::new().hash_one(std::process::id()) as u32,
+            held: hold.then(Vec::new),
+            ..Inner::default()
+        }));
         let client = Arc::new(Client {
             generation,
             label: target.label.clone(),
             tx: tx.clone(),
             inner: inner.clone(),
             proxy: proxy.clone(),
-            ids: RandomState::new(),
         });
         let target = target.clone();
         let hello = ToAgent::Hello { name: local_name(), scrollback: scrollback.min(u32::MAX as usize) as u32 };
@@ -149,36 +180,53 @@ impl Client {
     }
 
     fn send(&self, msg: ToAgent) {
+        let frame = msg.encode();
         let mut inner = self.inner.lock().unwrap();
-        match &mut inner.held {
-            Some(held) => held.push(msg),
-            None => {
-                let _ = self.tx.send(msg.encode());
-            },
+        if inner.dead.is_some() {
+            return;
+        }
+        let Inner { held, held_bytes, .. } = &mut *inner;
+        let sent = if let Some(held) = held {
+            if held.len() >= 4096 || *held_bytes + frame.capacity() > queue::LINK_LIMIT {
+                false
+            } else {
+                let id = match msg {
+                    ToAgent::Open { id, .. }
+                    | ToAgent::Attach { id, .. }
+                    | ToAgent::Input { id, .. }
+                    | ToAgent::Resize { id, .. }
+                    | ToAgent::Encoding { id, .. }
+                    | ToAgent::Close { id }
+                    | ToAgent::Detach { id } => Some(id),
+                    _ => None,
+                };
+                *held_bytes += frame.capacity();
+                held.push((id, frame));
+                true
+            }
+        } else {
+            self.tx.try_send(frame)
+        };
+        drop(inner);
+        if !sent {
+            self.die(full_queue());
         }
     }
 
     /// Send what waited (see `connect`), except for the tabs in `drop`, which are given up.
-    pub fn release(&self, drop: &[SessionId]) {
+    pub fn release(&self, discarded: &[SessionId]) {
         let mut inner = self.inner.lock().unwrap();
         let Some(held) = inner.held.take() else { return };
-        let gone: Vec<u32> = drop.iter().filter_map(|s| inner.ids.remove(s)).collect();
+        let gone: Vec<u32> = discarded.iter().filter_map(|s| inner.ids.remove(s)).collect();
         for id in &gone {
             inner.terms.remove(id);
         }
-        for msg in held {
-            let id = match &msg {
-                ToAgent::Open { id, .. }
-                | ToAgent::Attach { id, .. }
-                | ToAgent::Input { id, .. }
-                | ToAgent::Resize { id, .. }
-                | ToAgent::Utf8 { id, .. }
-                | ToAgent::Close { id }
-                | ToAgent::Detach { id } => Some(*id),
-                _ => None,
-            };
-            if !id.is_some_and(|id| gone.contains(&id)) {
-                let _ = self.tx.send(msg.encode());
+        inner.held_bytes = 0;
+        for (id, frame) in held {
+            if !id.is_some_and(|id| gone.contains(&id)) && !self.tx.try_send(frame) {
+                drop(inner);
+                self.die(full_queue());
+                return;
             }
         }
     }
@@ -188,21 +236,26 @@ impl Client {
         if inner.dead.is_none() {
             inner.dead = Some(why.clone());
             inner.terms.clear();
+            inner.held = None;
             inner.runs.clear();
             inner.saves.clear();
             drop(inner);
+            // Wake an idle writer so it closes ssh stdin, also on pre-connect overflow.
+            let _ = self.tx.try_send(Vec::new());
             let _ = self.proxy.send_event(UserEvent::Agent(self.generation, Event::Lost(why)));
         }
     }
 
     /// Register a terminal of tab `session`; `None` when the connection is gone (the tab gets
     /// the same news as the others).
-    fn register(&self, session: SessionId, id: u32) -> (mpsc::Receiver<Vec<u8>>, Arc<Mutex<RemoteTerm>>, bool) {
-        let (out_tx, out_rx) = mpsc::channel();
+    fn register(&self, session: SessionId, id: u32) -> (mpsc::Receiver<Output>, Arc<Mutex<RemoteTerm>>, bool) {
+        let (out_tx, out_rx) = mpsc::sync_channel(8);
         let state = Arc::new(Mutex::new(RemoteTerm::default()));
         let mut inner = self.inner.lock().unwrap();
         if let Some(why) = inner.dead.clone() {
             drop(inner);
+            // Wake an idle writer so it closes ssh stdin, also on pre-connect overflow.
+            let _ = self.tx.try_send(Vec::new());
             let _ = self.proxy.send_event(UserEvent::Agent(self.generation, Event::Lost(why)));
             return (out_rx, state, false);
         }
@@ -220,15 +273,24 @@ impl Client {
         cols: u16,
         rows: u16,
         cell: (u16, u16),
-        utf8: bool,
+        encoding: &str,
         cwd: Option<&Path>,
         argv: &[String],
-    ) -> (mpsc::Receiver<Vec<u8>>, Arc<Mutex<RemoteTerm>>, u32) {
-        let id = self.new_id();
+    ) -> (mpsc::Receiver<Output>, Arc<Mutex<RemoteTerm>>, u32) {
+        let id = self.inner.lock().unwrap().allocate_terminal();
         let (out_rx, state, alive) = self.register(session, id);
         if alive {
             let cwd = cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            self.send(ToAgent::Open { id, cols, rows, cell_w: cell.0, cell_h: cell.1, utf8, cwd, argv: argv.to_vec() });
+            self.send(ToAgent::Open {
+                id,
+                cols,
+                rows,
+                cell_w: cell.0,
+                cell_h: cell.1,
+                encoding: encoding.into(),
+                cwd,
+                argv: argv.to_vec(),
+            });
         }
         (out_rx, state, id)
     }
@@ -243,28 +305,23 @@ impl Client {
         cols: u16,
         rows: u16,
         cell: (u16, u16),
-        utf8: bool,
+        encoding: &str,
         cwd: Option<&Path>,
-    ) -> (mpsc::Receiver<Vec<u8>>, Arc<Mutex<RemoteTerm>>) {
+    ) -> (mpsc::Receiver<Output>, Arc<Mutex<RemoteTerm>>) {
         let (out_rx, state, alive) = self.register(session, id);
         if alive {
             let cwd = cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            self.send(ToAgent::Attach { id, cols, rows, cell_w: cell.0, cell_h: cell.1, utf8, cwd });
+            self.send(ToAgent::Attach {
+                id,
+                cols,
+                rows,
+                cell_w: cell.0,
+                cell_h: cell.1,
+                encoding: encoding.into(),
+                cwd,
+            });
         }
         (out_rx, state)
-    }
-
-    /// A number for a new terminal that no other computer picks.
-    fn new_id(&self) -> u32 {
-        let inner = self.inner.lock().unwrap();
-        let mut n = inner.next_req as u64 ^ (std::process::id() as u64) << 32;
-        loop {
-            n = n.wrapping_add(1);
-            let id = self.ids.hash_one(n) as u32;
-            if id != 0 && !inner.terms.contains_key(&id) {
-                return id;
-            }
-        }
     }
 
     fn remote(&self, session: SessionId) -> Option<u32> {
@@ -283,9 +340,9 @@ impl Client {
         }
     }
 
-    pub fn set_utf8(&self, session: SessionId, on: bool) {
+    pub fn set_encoding(&self, session: SessionId, name: &str) {
         if let Some(id) = self.remote(session) {
-            self.send(ToAgent::Utf8 { id, on });
+            self.send(ToAgent::Encoding { id, name: name.into() });
         }
     }
 
@@ -312,12 +369,12 @@ impl Client {
 
     /// The windows shown here (see `ToAgent::Layout`).
     pub fn layout(&self, windows: Vec<WindowMeta>) {
-        let _ = self.tx.send(ToAgent::Layout { windows }.encode());
+        self.send(ToAgent::Layout { windows });
     }
 
     /// Run a command on the host without a terminal. Blocks, so it is used from threads.
     pub fn run(&self, argv: Vec<String>, timeout: Duration) -> RunResult {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         let req = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(why) = &inner.dead {
@@ -329,15 +386,23 @@ impl Client {
             req
         };
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-        let _ = self.tx.send(ToAgent::Run { req, timeout_ms, argv }.encode());
-        rx.recv_timeout(timeout + Duration::from_secs(10))
-            .unwrap_or_else(|_| Err(trf!("no connection to {}", "ingen anslutning till {}", self.label)))
+        if !self.tx.try_send(ToAgent::Run { req, timeout_ms, argv }.encode()) {
+            self.inner.lock().unwrap().runs.remove(&req);
+            return Err(full_queue());
+        }
+        let result = rx.recv_timeout(timeout + Duration::from_secs(10));
+        self.inner.lock().unwrap().runs.remove(&req);
+        result.unwrap_or_else(|_| Err(trf!("no connection to {}", "ingen anslutning till {}", self.label)))
     }
 
     /// Save a file on the host for the programs of the tabs (see `inbox.rs`); its path there.
     /// Blocks until it is copied, so it is used from threads.
     pub fn save(&self, name: &str, data: Vec<u8>) -> SaveResult {
-        let (tx, rx) = mpsc::channel();
+        // Avoid allocating a large frame that cannot fit.
+        if self.tx.queued().saturating_add(data.len()) > queue::LINK_LIMIT {
+            return Err(full_queue());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
         let req = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(why) = &inner.dead {
@@ -350,7 +415,10 @@ impl Client {
         };
         // Time for the copy at a slow 50 kB/s; the answer comes at once over a fast link.
         let timeout = Duration::from_secs(30) + Duration::from_millis(data.len() as u64 / 50);
-        let _ = self.tx.send(ToAgent::Save { req, name: name.to_string(), data }.encode());
+        if !self.tx.try_send(ToAgent::Save { req, name: name.to_string(), data }.encode()) {
+            self.inner.lock().unwrap().saves.remove(&req);
+            return Err(full_queue());
+        }
         let result = rx.recv_timeout(timeout);
         self.inner.lock().unwrap().saves.remove(&req);
         result.unwrap_or_else(|_| Err(trf!("no answer from {}", "inget svar från {}", self.label)))
@@ -376,7 +444,9 @@ fn local_agent() -> Option<PathBuf> {
     // Next to zemterm, where a package puts it (/usr/bin/zemterm, /usr/lib/zemterm/), or in the
     // build directory.
     let musl = format!("../{}-unknown-linux-musl/release/zemterm-agent", std::env::consts::ARCH);
-    [dir.join("zemterm-agent"), dir.join("../lib/zemterm/zemterm-agent"), dir.join(musl)].into_iter().find(|p| p.is_file())
+    [dir.join("zemterm-agent"), dir.join("../lib/zemterm/zemterm-agent"), dir.join(musl)]
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// FNV-1a: names the agent version on the host, so a changed binary is uploaded again.
@@ -516,10 +586,9 @@ fn establish(target: &Target, status: &dyn Fn(String)) -> Result<Link, Failure> 
             return Err(Failure::Plain(why.into()));
         }
         status(trf!("Installing zemterm-agent on {}…", "Installerar zemterm-agent på {}…", target.label));
-        upload(target, &binary, &name).map_err(|e| Failure::Plain(trf!(
-            "could not install the agent: {e}",
-            "kunde inte installera agenten: {e}",
-        )))?;
+        upload(target, &binary, &name).map_err(|e| {
+            Failure::Plain(trf!("could not install the agent: {e}", "kunde inte installera agenten: {e}",))
+        })?;
     }
     unreachable!("the second attempt returns")
 }
@@ -552,8 +621,8 @@ fn connection(
     target: &Target,
     generation: u64,
     hello: ToAgent,
-    tx: mpsc::Sender<Vec<u8>>,
-    frames: mpsc::Receiver<Vec<u8>>,
+    tx: queue::Sender,
+    frames: mpsc::Receiver<queue::Packet>,
     inner: &Arc<Mutex<Inner>>,
     proxy: &EventLoopProxy<UserEvent>,
 ) {
@@ -562,11 +631,16 @@ fn connection(
     };
     let fail = |why: String, e: Event| {
         let mut i = inner.lock().unwrap();
+        if i.dead.is_some() {
+            return;
+        }
         i.dead = Some(why);
+        i.held = None;
         i.terms.clear();
         i.runs.clear();
         i.saves.clear();
         drop(i);
+        let _ = tx.try_send(Vec::new());
         event(e);
     };
     let link = match establish(target, &|s| event(Event::Status(s))) {
@@ -576,18 +650,24 @@ fn connection(
     };
     let Link { mut child, mut stdin, mut stdout, stderr } = link;
 
+    let writer_state = inner.clone();
     thread::spawn(move || {
         // Who this is comes first.
-        let mut ok = stdin.write_all(&hello.encode()).is_ok();
+        if writer_state.lock().unwrap().dead.is_some() || stdin.write_all(&hello.encode()).is_err() {
+            return;
+        }
         for frame in frames.iter() {
-            ok = ok && stdin.write_all(&frame).is_ok();
-            while ok {
+            if writer_state.lock().unwrap().dead.is_some() {
+                break;
+            }
+            let mut ok = stdin.write_all(frame.bytes()).is_ok();
+            while ok && writer_state.lock().unwrap().dead.is_none() {
                 match frames.try_recv() {
-                    Ok(f) => ok = stdin.write_all(&f).is_ok(),
+                    Ok(f) => ok = stdin.write_all(f.bytes()).is_ok(),
                     Err(_) => break,
                 }
             }
-            if !ok || stdin.flush().is_err() {
+            if !ok || stdin.flush().is_err() || writer_state.lock().unwrap().dead.is_some() {
                 break;
             }
         }
@@ -603,7 +683,9 @@ fn connection(
                 event(Event::State(windows));
             },
             FromAgent::Ping { n } => {
-                let _ = tx.send(ToAgent::Pong { n }.encode());
+                if !tx.try_send(ToAgent::Pong { n }.encode()) {
+                    break;
+                }
             },
             FromAgent::Taken { id, by } => {
                 if let Some(t) = i.terms.remove(&id) {
@@ -612,14 +694,19 @@ fn connection(
                     event(Event::Taken { session: t.session, by });
                 }
             },
-            FromAgent::Opened { id, pid } => {
+            FromAgent::Opened { id, pid, encoding } => {
                 if let Some(t) = i.terms.get(&id) {
                     t.state.lock().unwrap().pid = pid;
+                    if !encoding.is_empty() {
+                        event(Event::Encoding(t.session, encoding));
+                    }
                 }
             },
-            FromAgent::Output { id, data } => {
-                if let Some(out) = i.terms.get(&id).and_then(|t| t.output.as_ref()) {
-                    let _ = out.send(data);
+            FromAgent::Output { id, data, utf8 } => {
+                let out = i.terms.get(&id).and_then(|t| t.output.clone());
+                drop(i); // Backpressure must never hold the UI's connection lock.
+                if let Some(out) = out {
+                    let _ = out.send(Output { data, utf8 });
                 }
             },
             FromAgent::Info { id, info } => {
@@ -629,14 +716,20 @@ fn connection(
             },
             FromAgent::Exited { id, code, error } => {
                 // Only for tabs that are still open.
-                let session = i.terms.get(&id).map(|t| {
-                    if let (false, Some(out)) = (error.is_empty(), &t.output) {
-                        let _ = out.send(format!("zemterm-agent: {error}\r\n").into_bytes());
+                if let Some(session) = i.terms.get(&id).map(|t| t.session) {
+                    // On a normal exit the reader can still have final PTY output.
+                    // A rejected Open, however, must never cause a Close for its ID.
+                    let rejected = if error.is_empty() {
+                        None
+                    } else {
+                        i.ids.remove(&session);
+                        i.terms.remove(&id).and_then(|t| t.output)
+                    };
+                    drop(i);
+                    if let Some(out) = rejected {
+                        let data = format!("zemterm-agent: {error}\r\n").into_bytes();
+                        let _ = out.send(Output { data, utf8: true });
                     }
-                    t.session
-                });
-                drop(i);
-                if let Some(session) = session {
                     let _ = proxy.send_event(UserEvent::Exited(session, code));
                 }
             },
@@ -670,6 +763,15 @@ fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_ids_are_not_reissued() {
+        let mut inner = Inner { next_terminal: u32::MAX, ..Inner::default() };
+        let first = inner.allocate_terminal();
+        assert_ne!(first, 0);
+        // No local entries remain, and the request counter hasn't changed.
+        assert_ne!(first, inner.allocate_terminal());
+    }
 
     #[test]
     fn resolves_targets() {

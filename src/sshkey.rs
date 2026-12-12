@@ -56,16 +56,14 @@ pub fn is_ssh(command: &str) -> bool {
 
 /// Whether the ssh of `command` puts the key in the agent once it is unlocked
 /// (AddKeysToAgent): only then is there something for the other tabs to wait for.
-pub fn adds_keys(command: &str) -> bool {
+fn adds_keys(command: &str) -> bool {
     let Some(words) = pty::shell_split(command.trim()) else { return false };
     let Some((program, args)) = words.split_first() else { return false };
     // Prints the configuration for these arguments without connecting.
     let mut cmd = Command::new(program);
     cmd.arg("-G").args(args).stdout(Stdio::piped());
     let Some((Some(0), out)) = run(cmd) else { return false };
-    out.lines()
-        .find_map(|l| l.strip_prefix("addkeystoagent "))
-        .is_some_and(|v| !matches!(v.trim(), "no" | "false"))
+    out.lines().find_map(|l| l.strip_prefix("addkeystoagent ")).is_some_and(|v| !matches!(v.trim(), "no" | "false"))
 }
 
 /// The agent of the ssh running in the terminal of `shell` (the shell's pid); `None` while
@@ -81,8 +79,14 @@ fn agent_of(shell: i32) -> Option<Agent> {
 
 /// Ask the agent of the ssh in the terminal of `shell` until it has a key, telling the UI
 /// each time (`UserEvent::SshKey`), which also decides when to stop waiting otherwise.
-pub fn watch(token: u64, shell: i32, stop: Arc<AtomicBool>, proxy: EventLoopProxy<UserEvent>) {
-    let _ = thread::Builder::new().name("ssh-key".into()).spawn(move || {
+pub fn watch(token: u64, command: String, shell: i32, stop: Arc<AtomicBool>, proxy: EventLoopProxy<UserEvent>) {
+    let fallback = proxy.clone();
+    let spawned = thread::Builder::new().name("ssh-key".into()).spawn(move || {
+        // Even ssh -G can block on configuration lookups. The leader starts immediately.
+        if !adds_keys(&command) {
+            let _ = proxy.send_event(UserEvent::SshKey(token, Some(Agent::Missing)));
+            return;
+        }
         loop {
             thread::sleep(POLL);
             if stop.load(Ordering::Relaxed) {
@@ -95,6 +99,9 @@ pub fn watch(token: u64, shell: i32, stop: Arc<AtomicBool>, proxy: EventLoopProx
             }
         }
     });
+    if spawned.is_err() {
+        let _ = fallback.send_event(UserEvent::SshKey(token, Some(Agent::Missing)));
+    }
 }
 
 /// Run a command without a terminal; its exit code and output (when piped).

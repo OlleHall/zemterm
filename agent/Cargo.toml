@@ -10,3 +10,4 @@ repository = "https://github.com/OlleHall/zemterm"
 [dependencies]
 libc = "0.2"
 alacritty_terminal = "0.26"
+encoding_rs = "0.8"

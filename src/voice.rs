@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::config::VoiceConfig;
 use crate::http;
 use crate::lang::{self, tr, trf};
-use crate::session::UserEvent;
+use crate::session::{SessionId, UserEvent};
 
 const RATE: usize = 16_000;
 const FRAME_MS: usize = 30;
@@ -54,10 +54,10 @@ pub enum Phase {
 pub enum Event {
     /// Speech started (true) or ended (false).
     Hearing(bool),
-    /// Utterances waiting for or being transcribed.
-    Busy(usize),
-    /// Text for the active tab.
-    Text(String),
+    /// The UI identifies the destination when it receives the pause.
+    Utterance(Vec<i16>),
+    Finished,
+    Text(SessionId, String),
     /// One utterance failed, or the LLM did; listening goes on.
     Error(String),
     /// Recording ended by itself, e.g. no microphone or the ssh login failed.
@@ -66,6 +66,7 @@ pub enum Event {
 
 /// A running voice mode. Dropping it stops the recording.
 pub struct Voice {
+    jobs: mpsc::SyncSender<(SessionId, Vec<i16>)>,
     stop: Arc<AtomicBool>,
     /// Recording process, until the recorder thread has reaped it.
     pid: Arc<Mutex<Option<u32>>>,
@@ -77,38 +78,42 @@ impl Voice {
     pub fn start(cfg: &VoiceConfig, generation: u64, proxy: EventLoopProxy<UserEvent>) -> Voice {
         let stop = Arc::new(AtomicBool::new(false));
         let pid = Arc::new(Mutex::new(None));
-        let busy = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::channel::<Vec<i16>>();
+        // Each utterance is at most 45 seconds. Never let a slow server starve recording.
+        let (jobs, rx) = mpsc::sync_channel::<(SessionId, Vec<i16>)>(4);
         let send = move |e: Event| {
             let _ = proxy.send_event(UserEvent::Voice(generation, e));
         };
         {
-            let (cfg, stop, send, busy) = (cfg.clone(), stop.clone(), send.clone(), busy.clone());
-            let _ = thread::Builder::new().name("voice-worker".into()).spawn(move || {
-                for samples in rx {
-                    if !stop.load(Ordering::SeqCst) {
-                        transcribe(&cfg, &samples, &send);
+            let (cfg, cancelled, notify) = (cfg.clone(), stop.clone(), send.clone());
+            let worker = thread::Builder::new().name("voice-worker".into()).spawn(move || {
+                for (id, samples) in rx {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break;
                     }
-                    send(Event::Busy(busy.fetch_sub(1, Ordering::SeqCst) - 1));
+                    transcribe(&cfg, id, &samples, &notify);
+                    notify(Event::Finished);
                 }
             });
+            if let Err(e) = worker {
+                send(Event::Failed(e.to_string()));
+                return Voice { jobs, stop, pid };
+            }
         }
         {
             let (cfg, stop, pid) = (cfg.clone(), stop.clone(), pid.clone());
+            let notify = send.clone();
             let spawned = thread::Builder::new().name("voice-rec".into()).spawn(move || {
-                record(&cfg, &stop, &pid, |samples| {
-                    send(Event::Busy(busy.fetch_add(1, Ordering::SeqCst) + 1));
-                    let _ = tx.send(samples);
-                }, &send);
+                record(&cfg, &stop, &pid, &notify);
             });
             if let Err(e) = spawned {
-                eprintln!("{}", trf!(
-                    "zemterm: could not start recording: {e}",
-                    "zemterm: kunde inte starta inspelningen: {e}",
-                ));
+                send(Event::Failed(e.to_string()));
             }
         }
-        Voice { stop, pid }
+        Voice { jobs, stop, pid }
+    }
+
+    pub fn submit(&self, id: SessionId, samples: Vec<i16>) -> bool {
+        self.jobs.try_send((id, samples)).is_ok()
     }
 
     pub fn stop(&self) {
@@ -160,13 +165,7 @@ pub fn record_command(cfg: &VoiceConfig) -> Vec<String> {
     cmd
 }
 
-fn record(
-    cfg: &VoiceConfig,
-    stop: &AtomicBool,
-    pid: &Mutex<Option<u32>>,
-    mut utterance: impl FnMut(Vec<i16>),
-    send: &impl Fn(Event),
-) {
+fn record(cfg: &VoiceConfig, stop: &AtomicBool, pid: &Mutex<Option<u32>>, send: &impl Fn(Event)) {
     let cmd = record_command(cfg);
     let child = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -197,7 +196,7 @@ fn record(
             send(Event::Hearing(hearing));
         }
         if let Some(samples) = done {
-            utterance(samples);
+            send(Event::Utterance(samples));
         }
     }
     *pid.lock().unwrap() = None;
@@ -334,7 +333,7 @@ fn is_hallucination(text: &str) -> bool {
     WHOLE.contains(&t) || PARTS.iter().any(|p| t.contains(p))
 }
 
-fn transcribe(cfg: &VoiceConfig, samples: &[i16], send: &impl Fn(Event)) {
+fn transcribe(cfg: &VoiceConfig, id: SessionId, samples: &[i16], send: &impl Fn(Event)) {
     let llm = !cfg.llm_url.trim().is_empty();
     let text = match whisper(&cfg.whisper_url, samples, !llm) {
         Ok(t) => t,
@@ -345,16 +344,16 @@ fn transcribe(cfg: &VoiceConfig, samples: &[i16], send: &impl Fn(Event)) {
         return;
     }
     if !llm {
-        return send(Event::Text(text.to_string()));
+        return send(Event::Text(id, text.to_string()));
     }
     match correct(cfg, text) {
         // An answer much longer than the text means the model replied instead of correcting.
         Ok(fixed) if !fixed.trim().is_empty() && fixed.len() <= text.len() * 2 + 40 => {
-            send(Event::Text(fixed.trim().to_string()))
+            send(Event::Text(id, fixed.trim().to_string()))
         },
-        Ok(_) => send(Event::Text(text.to_string())),
+        Ok(_) => send(Event::Text(id, text.to_string())),
         Err(e) => {
-            send(Event::Text(text.to_string()));
+            send(Event::Text(id, text.to_string()));
             send(Event::Error(format!("LLM: {e}")));
         },
     }
@@ -371,11 +370,8 @@ fn whisper(url: &str, samples: &[i16], symbols: bool) -> Result<String, String> 
     if status != 200 {
         return Err(trf!("answered {status}: {}", "svarade {status}: {}", short(&body)));
     }
-    let v: Value = serde_json::from_str(&body).map_err(|_| trf!(
-        "unexpected answer: {}",
-        "oväntat svar: {}",
-        short(&body),
-    ))?;
+    let v: Value =
+        serde_json::from_str(&body).map_err(|_| trf!("unexpected answer: {}", "oväntat svar: {}", short(&body),))?;
     Ok(v.get("text").and_then(Value::as_str).unwrap_or_default().to_string())
 }
 
@@ -411,11 +407,8 @@ fn correct(cfg: &VoiceConfig, text: &str) -> Result<String, String> {
     if status != 200 {
         return Err(trf!("answered {status}: {}", "svarade {status}: {}", short(&body)));
     }
-    let v: Value = serde_json::from_str(&body).map_err(|_| trf!(
-        "unexpected answer: {}",
-        "oväntat svar: {}",
-        short(&body),
-    ))?;
+    let v: Value =
+        serde_json::from_str(&body).map_err(|_| trf!("unexpected answer: {}", "oväntat svar: {}", short(&body),))?;
     let content = v
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -441,7 +434,9 @@ mod tests {
     use super::*;
 
     fn tone(frames: usize, amp: i16) -> Vec<Vec<i16>> {
-        (0..frames).map(|f| (0..FRAME).map(|i| if (f * FRAME + i) % 2 == 0 { amp } else { -amp }).collect()).collect()
+        (0..frames)
+            .map(|f| (0..FRAME).map(|i| if (f * FRAME + i).is_multiple_of(2) { amp } else { -amp }).collect())
+            .collect()
     }
 
     #[test]
@@ -449,22 +444,21 @@ mod tests {
         let mut vad = Vad::new(500);
         let mut out = Vec::new();
         let input: Vec<Vec<i16>> =
-            [tone(20, 20), tone(30, 3000), tone(SILENCE_FRAMES + 2, 20), tone(3, 3000), tone(SILENCE_FRAMES + 2, 20)].concat();
+            [tone(20, 20), tone(30, 3000), tone(SILENCE_FRAMES + 2, 20), tone(3, 3000), tone(SILENCE_FRAMES + 2, 20)]
+                .concat();
         for f in &input {
             out.extend(vad.push(f));
         }
         // The long sound is an utterance with the pre-roll in front; the short click is dropped.
         assert_eq!(out.len(), 1);
         let n = out[0].len() / FRAME;
-        assert!(n >= 30 + SILENCE_FRAMES && n <= 30 + SILENCE_FRAMES + PRE_ROLL_FRAMES + 1, "{n} frames");
+        assert!((30 + SILENCE_FRAMES..=30 + SILENCE_FRAMES + PRE_ROLL_FRAMES + 1).contains(&n), "{n} frames");
         assert!(!vad.speaking);
     }
 
     #[test]
     fn builds_commands() {
-        let mut cfg = VoiceConfig::default();
-        cfg.ssh_host = String::new();
-        cfg.audio_device = "plughw:1,0".into();
+        let mut cfg = VoiceConfig { audio_device: "plughw:1,0".into(), ..VoiceConfig::default() };
         assert_eq!(record_command(&cfg)[..3], ["arecord", "--quiet", "--device=plughw:1,0"]);
         cfg.ssh_host = "-p 2222 me@desk".into();
         let cmd = record_command(&cfg);

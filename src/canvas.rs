@@ -286,7 +286,15 @@ pub fn text_width_styled(fonts: &mut FontLibrary, set: SetId, s: &str, style: u8
 }
 
 /// Draw a string with its baseline at `baseline`. Returns the advance width.
-pub fn draw_text(cv: &mut Canvas<'_>, fonts: &mut FontLibrary, set: SetId, x: i32, baseline: i32, s: &str, color: u32) -> i32 {
+pub fn draw_text(
+    cv: &mut Canvas<'_>,
+    fonts: &mut FontLibrary,
+    set: SetId,
+    x: i32,
+    baseline: i32,
+    s: &str,
+    color: u32,
+) -> i32 {
     draw_styled(cv, fonts, set, x, baseline, s, color, 0)
 }
 

@@ -156,7 +156,8 @@ mod tests {
     fn parses_responses() {
         let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello trailing";
         assert_eq!(parse_response(plain), Some((200, b"hello".to_vec())));
-        let chunked = b"HTTP/1.1 422 Unprocessable\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab\r\n\r\n3;x=y\r\ncde\r\n0\r\n\r\n";
+        let chunked =
+            b"HTTP/1.1 422 Unprocessable\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab\r\n\r\n3;x=y\r\ncde\r\n0\r\n\r\n";
         assert_eq!(parse_response(chunked), Some((422, b"ab\r\ncde".to_vec())));
         assert_eq!(parse_response(b"garbage"), None);
     }

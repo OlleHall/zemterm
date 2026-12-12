@@ -49,16 +49,10 @@ fn numbered(name: &str, n: u32) -> String {
 /// Save `data` under (a cleaned) `name`, with a number added when the name is taken; the
 /// full path. Only the user can read the directory and the file.
 pub fn save(name: &str, data: &[u8]) -> io::Result<PathBuf> {
-    let dir = dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, tr!(
-        "HOME is not set",
-        "HOME är inte satt",
-    )))?;
+    let dir =
+        dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, tr!("HOME is not set", "HOME är inte satt",)))?;
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    sweep(&dir);
-    // Where earlier versions put them.
-    let old = dir.with_file_name("filer");
-    sweep(&old);
-    let _ = fs::remove_dir(old);
+    cleanup(&dir);
     let name = clean_name(name);
     for n in 1..1000 {
         let path = dir.join(if n == 1 { name.clone() } else { numbered(&name, n) });
@@ -78,8 +72,31 @@ pub fn save(name: &str, data: &[u8]) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, trf!("{name} already exists", "{name} finns redan")))
 }
 
+/// Sweep on startup, then even when no new files arrive. Both the local
+/// application and the persistent remote server own their respective cache.
+pub fn start_cleanup() {
+    let Some(dir) = dir() else { return };
+    let _ = std::thread::Builder::new().name("file-cleanup".into()).spawn(move || {
+        loop {
+            cleanup(&dir);
+            std::thread::sleep(Duration::from_secs(10 * 60));
+        }
+    });
+}
+
+fn cleanup(dir: &Path) {
+    sweep(dir);
+    // Where earlier versions put them.
+    let old = dir.with_file_name("filer");
+    sweep(&old);
+    let _ = fs::remove_dir(old);
+}
+
 /// Remove files older than `KEEP`.
 fn sweep(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for e in entries.flatten() {
@@ -99,6 +116,24 @@ fn sweep(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_removes_only_expired_files() {
+        let root = std::env::temp_dir().join(format!("zemterm-sweep-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let expired = dir.join("expired");
+        let file = fs::File::create(&expired).unwrap();
+        file.set_modified(SystemTime::now() - KEEP - Duration::from_secs(1)).unwrap();
+        fs::write(dir.join("recent"), b"keep").unwrap();
+        fs::create_dir(dir.join("subdir")).unwrap();
+        cleanup(&dir);
+        assert!(!expired.exists());
+        assert!(dir.join("recent").exists());
+        assert!(dir.join("subdir").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cleans_names() {

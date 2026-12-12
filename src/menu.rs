@@ -248,7 +248,14 @@ impl Menu {
     }
 
     /// A menu opened from a button: below it, or above it when there is no room below.
-    pub fn at_button(items: Vec<MenuItem>, button: Rect, fonts: &mut FontLibrary, ui: SetId, scale: f64, bounds: Rect) -> Menu {
+    pub fn at_button(
+        items: Vec<MenuItem>,
+        button: Rect,
+        fonts: &mut FontLibrary,
+        ui: SetId,
+        scale: f64,
+        bounds: Rect,
+    ) -> Menu {
         let mut menu = Menu::new(items, button.x as f64, button.bottom() as f64, fonts, ui, scale, bounds);
         let r = &mut menu.levels[0].rect;
         if r.y < button.bottom() {
@@ -287,7 +294,14 @@ impl Menu {
     }
 
     /// A menu used as a drop-down below a widget.
-    pub fn dropdown(items: Vec<MenuItem>, anchor: Rect, fonts: &mut FontLibrary, ui: SetId, scale: f64, bounds: Rect) -> Menu {
+    pub fn dropdown(
+        items: Vec<MenuItem>,
+        anchor: Rect,
+        fonts: &mut FontLibrary,
+        ui: SetId,
+        scale: f64,
+        bounds: Rect,
+    ) -> Menu {
         let mut menu = Menu::new(items, anchor.x as f64, anchor.bottom() as f64, fonts, ui, scale, bounds);
         let l = &mut menu.levels[0];
         l.rect.w = l.rect.w.max(anchor.w);
@@ -367,11 +381,12 @@ impl Menu {
     pub fn press(&mut self, fonts: &mut FontLibrary, x: f64, y: f64) -> MenuEvent {
         let Some(li) = self.level_at(x, y) else { return MenuEvent::Close };
         let m = self.m;
-        if let Some(i) = self.levels[li].item_at(&m, x, y) {
-            if !self.levels[li].items[i].children.is_empty() && self.levels[li].open_child != Some(i) {
-                self.open_submenu(fonts, li, i);
-                return MenuEvent::Redraw;
-            }
+        if let Some(i) = self.levels[li].item_at(&m, x, y)
+            && !self.levels[li].items[i].children.is_empty()
+            && self.levels[li].open_child != Some(i)
+        {
+            self.open_submenu(fonts, li, i);
+            return MenuEvent::Redraw;
         }
         MenuEvent::None
     }
@@ -457,14 +472,14 @@ impl Menu {
                 MenuEvent::Redraw
             },
             Key::Named(NamedKey::ArrowRight) => {
-                if let Some(h) = self.levels[li].hover {
-                    if !self.levels[li].items[h].children.is_empty() {
-                        self.open_submenu(fonts, li, h);
-                        if let Some(child) = self.levels.get_mut(li + 1) {
-                            child.hover = step(child, None, 1);
-                        }
-                        return MenuEvent::Redraw;
+                if let Some(h) = self.levels[li].hover
+                    && !self.levels[li].items[h].children.is_empty()
+                {
+                    self.open_submenu(fonts, li, h);
+                    if let Some(child) = self.levels.get_mut(li + 1) {
+                        child.hover = step(child, None, 1);
                     }
+                    return MenuEvent::Redraw;
                 }
                 MenuEvent::None
             },
@@ -548,7 +563,15 @@ impl Menu {
                 if let Some(sc) = &item.shortcut {
                     let w = text_width(fonts, ui, sc);
                     let x = row.right() - m.arrow_w - w;
-                    draw_text(cv, fonts, ui, x, ty, sc, if item.enabled { theme.text_dim } else { theme.text_disabled });
+                    draw_text(
+                        cv,
+                        fonts,
+                        ui,
+                        x,
+                        ty,
+                        sc,
+                        if item.enabled { theme.text_dim } else { theme.text_disabled },
+                    );
                 }
                 if !item.children.is_empty() {
                     let ax = (row.right() - m.arrow_w / 2 - 2) as f32;
@@ -603,12 +626,5 @@ fn layout(
         y = bounds.bottom() - h;
     }
     y = y.max(bounds.y);
-    Level {
-        items,
-        rect: Rect::new(x, y, w, h),
-        hover: None,
-        scroll: 0,
-        open_child: None,
-        scrollable: content_h > h,
-    }
+    Level { items, rect: Rect::new(x, y, w, h), hover: None, scroll: 0, open_child: None, scrollable: content_h > h }
 }

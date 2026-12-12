@@ -173,9 +173,7 @@ fn kdeglobals_paths() -> Vec<PathBuf> {
 }
 
 fn gtk_settings_paths() -> Vec<PathBuf> {
-    config_home()
-        .map(|d| vec![d.join("gtk-4.0/settings.ini"), d.join("gtk-3.0/settings.ini")])
-        .unwrap_or_default()
+    config_home().map(|d| vec![d.join("gtk-4.0/settings.ini"), d.join("gtk-3.0/settings.ini")]).unwrap_or_default()
 }
 
 fn desktop() -> String {
@@ -195,10 +193,8 @@ pub fn system_stamp() -> Vec<Option<SystemTime>> {
 fn system_theme() -> Theme {
     let desktop = desktop();
     let kde_ok = desktop.is_empty() || desktop.contains("KDE");
-    if kde_ok {
-        if let Some(theme) = kde_theme() {
-            return theme;
-        }
+    if kde_ok && let Some(theme) = kde_theme() {
+        return theme;
     }
     if let Some(dark) = gtk_prefers_dark(&desktop) {
         return if dark { Theme::dark() } else { Theme::light() };
@@ -219,10 +215,10 @@ fn ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
         if !in_section {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim());
         }
     }
     None
@@ -237,15 +233,10 @@ fn parse_rgb(v: &str) -> Option<u32> {
 fn kde_theme() -> Option<Theme> {
     let texts: Vec<String> = kdeglobals_paths().iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
     // The user's file overrides the system-wide ones key by key.
-    let color = |section: &str, key: &str| {
-        texts.iter().find_map(|t| ini_value(t, section, key).and_then(parse_rgb))
-    };
+    let color = |section: &str, key: &str| texts.iter().find_map(|t| ini_value(t, section, key).and_then(parse_rgb));
     let window_bg = color("Colors:Window", "BackgroundNormal")?;
-    let window_fg = color("Colors:Window", "ForegroundNormal").unwrap_or(if luma(window_bg) < 128 {
-        0xfcfcfc
-    } else {
-        0x232629
-    });
+    let window_fg =
+        color("Colors:Window", "ForegroundNormal").unwrap_or(if luma(window_bg) < 128 { 0xfcfcfc } else { 0x232629 });
     let scheme = Scheme {
         window_bg,
         window_fg,
@@ -261,32 +252,31 @@ fn kde_theme() -> Option<Theme> {
 
 /// Whether a GTK-based desktop asks for a dark theme; `None` when it does not say.
 fn gtk_prefers_dark(desktop: &str) -> Option<bool> {
-    if let Ok(theme) = std::env::var("GTK_THEME") {
-        if !theme.is_empty() {
-            return Some(theme.to_ascii_lowercase().contains("dark"));
-        }
+    if let Ok(theme) = std::env::var("GTK_THEME")
+        && !theme.is_empty()
+    {
+        return Some(theme.to_ascii_lowercase().contains("dark"));
     }
-    if desktop.contains("GNOME") || desktop.contains("UNITY") || desktop.contains("CINNAMON") {
-        if let Ok(out) = std::process::Command::new("gsettings")
+    if (desktop.contains("GNOME") || desktop.contains("UNITY") || desktop.contains("CINNAMON"))
+        && let Ok(out) = std::process::Command::new("gsettings")
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
             .stderr(std::process::Stdio::null())
             .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if s.contains("prefer-dark") {
-                return Some(true);
-            }
-            if s.contains("prefer-light") {
-                return Some(false);
-            }
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        if s.contains("prefer-dark") {
+            return Some(true);
+        }
+        if s.contains("prefer-light") {
+            return Some(false);
         }
     }
     for path in gtk_settings_paths() {
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if let Some(v) = ini_value(&text, "Settings", "gtk-application-prefer-dark-theme") {
-            if v == "1" || v.eq_ignore_ascii_case("true") {
-                return Some(true);
-            }
+        if let Some(v) = ini_value(&text, "Settings", "gtk-application-prefer-dark-theme")
+            && (v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            return Some(true);
         }
         if let Some(name) = ini_value(&text, "Settings", "gtk-theme-name") {
             return Some(name.to_ascii_lowercase().contains("dark"));

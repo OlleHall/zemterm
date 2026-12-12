@@ -1,5 +1,6 @@
 //! Configuration file handling (`~/.config/zemterm/zemterm.toml`).
 
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::{fs, io};
 
@@ -422,34 +423,44 @@ impl Config {
         }
     }
 
-    /// Save the settings of a `--connect` host: what differs from the main configuration and the
-    /// host's own tab groups go to its profile (which is removed when it would be empty), while
-    /// the remote hosts and voice mode, which are the same in every window, go to the main file.
-    pub fn save_profile(&self, name: &str) -> io::Result<()> {
+    /// Serialize read-modify-rename across local and --connect processes. The directory
+    /// stays put when the files are replaced, so every writer locks the same inode.
+    pub fn save_changes(&self, previous: &Config, host: Option<&str>) -> io::Result<()> {
+        let path = Self::path();
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let lock = fs::File::open(dir)?;
+        // SAFETY: lock owns this descriptor until the end of the function.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut edits = diff(&to_table(self)?, &to_table(previous)?);
+        let mut base = read_table(&path).map_err(io::Error::other)?.unwrap_or_default();
+        let old = host
+            .map(|name| read_table(&Self::profile_path(name)))
+            .transpose()
+            .map_err(io::Error::other)?
+            .flatten()
+            .unwrap_or_default();
+        let global = if host.is_some() { split_global_edits(&mut edits, &old) } else { std::mem::take(&mut edits) };
+        // Include defaults on first save, keep hand-written values and unknown keys.
+        if !global.is_empty() || (host.is_none() && !path.exists()) {
+            let mut merged = to_table(&Config::default())?;
+            merge(&mut merged, &base);
+            merge(&mut merged, &global);
+            let _: Config = toml::Value::Table(merged.clone()).try_into().map_err(io::Error::other)?;
+            let body = toml::to_string_pretty(&merged).map_err(io::Error::other)?;
+            let tmp = path.with_extension("toml.tmp");
+            fs::write(&tmp, format!("{}{body}", header()))?;
+            fs::rename(tmp, &path)?;
+            base = merged;
+        }
+        let Some(name) = host else { return Ok(()) };
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let profile = apply_profile_edits(base, old, &edits)?;
         let path = Self::profile_path(name);
-        let base_table = read_table(&Self::path()).map_err(io::Error::other)?.unwrap_or_default();
-        let mut base: Config = toml::Value::Table(base_table).try_into().map_err(io::Error::other)?;
-        base.sanitize();
-        let old = read_table(&path).map_err(io::Error::other)?.unwrap_or_default();
-        // Unless the profile sets them itself (by hand).
-        let mut global_changed = false;
-        if !old.contains_key("remote") && base.remotes != self.remotes {
-            base.remotes = self.remotes.clone();
-            global_changed = true;
-        }
-        if !old.contains_key("voice") && base.voice != self.voice {
-            base.voice = self.voice.clone();
-            global_changed = true;
-        }
-        if !old.contains_key("language") && base.language != self.language {
-            base.language = self.language;
-            global_changed = true;
-        }
-        if global_changed {
-            base.save()?;
-        }
-
-        let profile = profile_table(&to_table(self)?, &to_table(&base)?, &old);
         if profile.is_empty() {
             return match fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -473,20 +484,8 @@ impl Config {
         fs::rename(tmp, path)
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let body = toml::to_string_pretty(self).map_err(io::Error::other)?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, format!("{}{body}", header()))?;
-        fs::rename(tmp, path)
-    }
-
     fn sanitize(&mut self) {
-        if !(self.font_size.is_finite() && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size))
-        {
+        if !(self.font_size.is_finite() && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)) {
             self.font_size = Config::default().font_size;
         }
         if !crate::encoding::is_known(&self.encoding) {
@@ -505,6 +504,28 @@ const GLOBAL_KEYS: &[&str] = &["remote", "voice", "keybindings", "language"];
 /// Settings that each place has for itself: the local windows theirs and every `--connect` host
 /// its own. A profile never inherits them from the main file.
 const HOST_KEYS: &[&str] = &["group"];
+
+/// Settings explicitly overridden in a profile are still edited there.
+fn split_global_edits(edits: &mut toml::Table, profile: &toml::Table) -> toml::Table {
+    let mut global = toml::Table::new();
+    for &key in GLOBAL_KEYS {
+        if !profile.contains_key(key)
+            && let Some(value) = edits.remove(key)
+        {
+            global.insert(key.to_string(), value);
+        }
+    }
+    global
+}
+
+fn apply_profile_edits(base: toml::Table, mut profile: toml::Table, edits: &toml::Table) -> io::Result<toml::Table> {
+    let mut defaults = to_table(&Config::default())?;
+    merge(&mut defaults, &base);
+    merge(&mut profile, edits);
+    let current = with_profile(defaults.clone(), &profile);
+    let _: Config = toml::Value::Table(current.clone()).try_into().map_err(io::Error::other)?;
+    Ok(profile_table(&current, &defaults, &profile))
+}
 
 /// The configuration of a `--connect` host: the main one with the host's profile on top.
 fn with_profile(mut base: toml::Table, profile: &toml::Table) -> toml::Table {
@@ -544,7 +565,14 @@ fn read_table(path: &std::path::Path) -> Result<Option<toml::Table>, String> {
     }
 }
 
-fn to_table(cfg: &Config) -> io::Result<toml::Table> {
+/// Keep other edits made while a dialog was open, including other voice settings.
+pub fn with_edits<T: Serialize + serde::de::DeserializeOwned>(current: &T, before: &T, after: &T) -> io::Result<T> {
+    let mut merged = to_table(current)?;
+    merge(&mut merged, &diff(&to_table(after)?, &to_table(before)?));
+    toml::Value::Table(merged).try_into().map_err(io::Error::other)
+}
+
+fn to_table(cfg: &impl Serialize) -> io::Result<toml::Table> {
     match toml::Value::try_from(cfg).map_err(io::Error::other)? {
         toml::Value::Table(t) => Ok(t),
         _ => Err(io::Error::other(tr!("the configuration is not a table", "konfigurationen är ingen tabell"))),
@@ -657,8 +685,7 @@ mod tests {
     #[test]
     fn hosts_have_their_own_tab_groups() {
         let group = |name: &str| TabGroup { name: name.into(), tabs: vec![GroupTab::default()] };
-        let mut local = Config::default();
-        local.groups = vec![group("Enheter")];
+        let local = Config { groups: vec![group("Enheter")], ..Config::default() };
         let base = to_table(&local).unwrap();
 
         // A host without a profile has no groups, also not the local ones.
@@ -675,6 +702,39 @@ mod tests {
         assert_eq!(back.groups, host.groups);
         host.groups = vec![group("Enheter")];
         assert!(profile_table(&to_table(&host).unwrap(), &base, &toml::Table::new()).contains_key("group"));
+    }
+
+    #[test]
+    fn stale_window_only_saves_edited_fields() {
+        let original = Config::default();
+        let mut mine = original.clone();
+        mine.font_size = 16.0;
+        let mut recent = original.clone();
+        recent.language = Language::Swedish;
+        recent.voice.auto_enter = true;
+        recent.remotes.push(RemoteHost { host: "extra.host".into(), ..RemoteHost::default() });
+        let saved = with_edits(&recent, &original, &mine).unwrap();
+        assert_eq!(saved.language, Language::Swedish);
+        assert_eq!(saved.remotes, recent.remotes);
+        assert!(saved.voice.auto_enter);
+        assert_eq!(saved.font_size, 16.0);
+        let mut edits = diff(&to_table(&mine).unwrap(), &to_table(&original).unwrap());
+        let profile = "show_scrollbar = false".parse().unwrap();
+        assert!(split_global_edits(&mut edits, &profile).is_empty());
+        let host = apply_profile_edits(to_table(&recent).unwrap(), profile, &edits).unwrap();
+        assert_eq!(host.len(), 2);
+        assert_eq!(host["show_scrollbar"].as_bool(), Some(false));
+        assert_eq!(host["font_size"].as_float(), Some(16.0));
+    }
+
+    #[test]
+    fn concurrent_voice_dialogs_can_change_different_fields() {
+        let original = VoiceConfig::default();
+        let current = VoiceConfig { auto_enter: true, ..original.clone() };
+        let edited = VoiceConfig { threshold: 800, ..original.clone() };
+        let saved = with_edits(&current, &original, &edited).unwrap();
+        assert_eq!(saved.threshold, 800);
+        assert!(saved.auto_enter);
     }
 
     #[test]

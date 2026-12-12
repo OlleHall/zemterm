@@ -101,6 +101,9 @@ When the font size changes, the new size is shown for a moment in the middle of 
 Tabs can also be dragged with the mouse, closed with a middle click and renamed with a double
 click. A double click on empty space in the tab bar opens a new tab.
 
+Double-click anywhere in a link such as `https://www.zemware.se` to select the entire
+address, even across wrapped lines. Middle-click to paste it or press Ctrl+Shift+C to copy it.
+
 ## Tab titles from scripts
 
 A tab is automatically called "directory : program". A program can set the tab's name with the
@@ -225,7 +228,8 @@ password dialog through `SSH_ASKPASS` (ksshaskpass in KDE).
 The tabs live on on the host when the window is closed, when the connection breaks or when the
 computer you sit at dies, much like in tmux: the next `zemterm --connect=janeway`, from any
 computer, opens the windows again with the same tabs, the same screen and the same scrollback, and
-programs like Claude Code have kept working in the meantime.
+programs like Claude Code have kept working in the meantime. If you specify `--group` or `-e`,
+the requested tabs open in their own window alongside the restored windows.
 
 - **Closing the window** detaches it; the tabs go on on the host. Closing a tab (Ctrl+Shift+W) or
   ending its shell removes it there too. Right click on the tab bar → "Close Window and End Its
@@ -237,9 +241,9 @@ programs like Claude Code have kept working in the meantime.
 - **Two computers at once** works: each has its own windows, and a new `--connect` opens only the
   windows that nobody shows. A computer that no longer answers (that died without the connection
   being closed) gives up its windows when a new one connects.
-- **Rebooting the host** ends all programs, but the windows and the tabs' names and directories are
-  saved as they change. After a reboot the tabs open again with new shells in the same
-  directories, and a line at the top says what ran there.
+- **Rebooting the host** ends all programs. The agent saves the windows and each tab's name,
+  directory and character encoding as they change. After a reboot the tabs open again with
+  new shells in the same directories, and a line at the top says what ran there.
 - **New version:** when a newer zemterm connects, its agent takes over from the old one without the
   tabs noticing (other connections are broken and connect again). An older zemterm can connect to
   a newer agent but does not replace it.
@@ -266,8 +270,9 @@ Ctrl+Shift+V does the same in all tabs and programs when the clipboard has a pic
 in a local tab it is saved locally. A file dropped on a `--connect` tab is copied to the host as
 well (at most 48 MB, not directories) and gets its path there instead of the local one.
 
-The files are saved in `~/.cache/zemterm/files/` where the shell runs, readable only by you, and
-removed after a day. With plain ssh tabs (without `--connect`) zemterm cannot copy there.
+The files are saved in `~/.cache/zemterm/files/` where the shell runs, readable only by you.
+Zemterm and the agent remove files older than a day at startup, when saving another file
+and every ten minutes while running. With plain ssh tabs (without `--connect`) zemterm cannot copy there.
 
 ### A profile per host
 
@@ -276,7 +281,8 @@ differs from the usual settings. If you change, say, the font size or the color 
 only to janeway, while everything else follows the usual settings. If nothing differs there is no
 file. The tab groups, however, are the host's own and do not inherit the local ones; they are in
 the profile as long as the host has any. The remote connections, voice mode and the language are
-the same in all windows.
+the same in all windows. Each save updates only the fields you edited. For changes to the same
+field, the last save wins. Each list of remote connections or tab groups counts as one field.
 
 ### In the KDE menu
 
@@ -297,8 +303,9 @@ Categories=System;TerminalEmulator;
 The microphone at the right end of the tab bar, Ctrl+Shift+M or "Voice Mode" in the context menu
 turns voice mode on. The tab bar turns green (also when it is otherwise hidden), and what you say
 is typed into the active tab of the window that last had focus when you pause for about a second.
-It works in everything that runs in the tab, also ssh and tmux. The microphone turns red while you
-speak and orange while the text is transcribed.
+The text and optional Enter go to that tab even if you switch tabs before transcription finishes.
+Closing the tab discards the result. Voice mode also works in ssh and tmux. The microphone
+turns red while you speak and orange while the text is transcribed.
 
 Each utterance is sent to a Whisper server, and the text is then corrected by an LLM with an
 OpenAI-compatible chat completions API: characters that are read out become characters ("h t t p s
@@ -391,17 +398,27 @@ selection color and the color of root tabs are kept when you change scheme.
 Your own Konsole schemes (`.colorscheme`) in `~/.local/share/konsole/` or `~/.local/share/zemterm/`
 are added at the end of the list.
 
+## Tests
+
+Run `cargo test --workspace --locked` for unit tests. Run `cargo build --workspace --locked`
+followed by `python3 tests/gui.py` to test the windows and agent together on a separate X11
+display. The tests simulate ssh and microphone input. They require Linux, Python 3, Xvfb, xauth,
+xwininfo, xclip, libXtst and a monospace font.
+
 ## Structure
 
 | File | Contents |
 |---|---|
-| `main.rs` | event loop, windows/tabs, shortcuts, mouse, clipboard, menu contents |
+| `main.rs` | event loop and application state |
+| `tabs.rs`, `groups.rs`, `connect.rs` | windows, tabs, tab groups and reconnection |
+| `commands.rs`, `mouse.rs`, `clipboard.rs`, `menus.rs` | shortcuts, mouse, clipboard and menu contents |
+| `queue.rs` | bounded write queues for terminals and agent connections |
 | `window.rs` | layout, rendering of the grid, tab bar, scrollbar |
 | `session.rs`, `pty.rs` | shell process, PTY, reader/writer threads |
 | `encoding.rs` | conversion between the PTY and UTF-8 |
 | `font.rs` | font lookup (fontdb), rasterizing (swash), fallback fonts, glyph cache |
 | `boxdraw.rs` | box drawing, block characters and powerline drawn exactly per cell |
-| `menu.rs`, `dialog.rs` | popup menus and dialogs |
+| `menu.rs`, `dialog.rs`, `dialog/` | popup menus and dialogs |
 | `lang.rs` | the language of the interface: every text in English and Swedish |
 | `schemes.rs` | color schemes, reading Konsole's `.colorscheme` files |
 | `remote.rs` | remote tabs: ssh commands, fetching tmux sessions, menus |
@@ -409,7 +426,7 @@ are added at the end of the list.
 | `upload.rs`, `inbox.rs` | pictures on the clipboard and dropped files are saved where the shell runs and pasted as a path |
 | `screen.rs` | a terminal's screen, scrollback and modes as bytes, to show it again |
 | `agent/` | `zemterm-agent`: the server that runs the terminals on the host and reads /proc there, and what ssh starts |
-| `voice.rs`, `http.rs` | voice mode: recording, speech detection, Whisper and LLM correction (the instructions in `dictation_prompt_*.txt`) |
+| `dictation.rs`, `voice.rs`, `http.rs` | voice mode: recording, speech detection, Whisper and LLM correction (the instructions in `dictation_prompt_*.txt`) |
 | `actions.rs`, `input.rs` | shortcuts, key and mouse encoding (xterm) |
 
 The terminal emulation (VT parser, grid, scrollback, selection) comes from `alacritty_terminal`.

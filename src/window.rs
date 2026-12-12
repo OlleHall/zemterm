@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermMode};
@@ -198,11 +199,9 @@ fn snapshot(term: &Term<Listener>, pal: &Palette, bold_bright: bool, size: GridS
             CellSnap { c: cell.c, fg, bg, ul, flags, zw: cell.zerowidth().map(<[char]>::to_vec) };
     }
     let crow = cursor.point.line.0 + offset as i32;
-    let cursor = (cursor.shape != CursorShape::Hidden
-        && crow >= 0
-        && (crow as usize) < rows
-        && cursor.point.column.0 < cols)
-        .then(|| (cursor.point.column.0, crow as usize, cursor.shape));
+    let cursor =
+        (cursor.shape != CursorShape::Hidden && crow >= 0 && (crow as usize) < rows && cursor.point.column.0 < cols)
+            .then_some((cursor.point.column.0, crow as usize, cursor.shape));
     Snap { cols, rows, cells, cursor, display_offset: offset, history: term.grid().history_size() }
 }
 
@@ -224,6 +223,8 @@ pub struct MouseState {
     pub y: f64,
     pub left_down: bool,
     pub selecting: bool,
+    /// Original URL while dragging from a double click.
+    pub url_anchor: Option<SelectionRange>,
     pub click_count: u32,
     pub last_click: Option<Instant>,
     pub last_click_pos: (i32, i32),
@@ -534,19 +535,18 @@ impl TermWindow {
             let mut cv = Canvas::new(&mut frame, w as i32, h as i32);
             self.paint(&mut cv, fonts, cfg, pal, theme);
         }
-        if self.surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap()).is_ok() {
-            if let Ok(mut buf) = self.surface.buffer_mut() {
-                if buf.len() == frame.len() {
-                    // The top byte is unused in XRGB8888, but some compositors (seen on KDE
-                    // Wayland) treat it as alpha: 0 makes the window transparent, and since
-                    // it claims to be opaque, frames then pile up into white. Send it opaque.
-                    for (dst, src) in buf.iter_mut().zip(&frame) {
-                        *dst = src | 0xff00_0000;
-                    }
-                    self.window.pre_present_notify();
-                    let _ = buf.present();
-                }
+        if self.surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap()).is_ok()
+            && let Ok(mut buf) = self.surface.buffer_mut()
+            && buf.len() == frame.len()
+        {
+            // The top byte is unused in XRGB8888, but some compositors (seen on KDE
+            // Wayland) treat it as alpha: 0 makes the window transparent, and since
+            // it claims to be opaque, frames then pile up into white. Send it opaque.
+            for (dst, src) in buf.iter_mut().zip(&frame) {
+                *dst = src | 0xff00_0000;
             }
+            self.window.pre_present_notify();
+            let _ = buf.present();
         }
         self.frame = frame;
         self.update_title();
@@ -564,14 +564,14 @@ impl TermWindow {
             cv.set_clip(term_area);
             let ime = draw_terminal(cv, fonts, set, lay.term, &snap, pal, self.focused);
             cv.reset_clip();
-            if let Some(area) = ime {
-                if area != self.ime_area {
-                    self.ime_area = area;
-                    self.window.set_ime_cursor_area(
-                        PhysicalPosition::new(area.0, area.1),
-                        PhysicalSize::new(area.2 as u32, area.3 as u32),
-                    );
-                }
+            if let Some(area) = ime
+                && area != self.ime_area
+            {
+                self.ime_area = area;
+                self.window.set_ime_cursor_area(
+                    PhysicalPosition::new(area.0, area.1),
+                    PhysicalSize::new(area.2 as u32, area.3 as u32),
+                );
             }
             self.draw_scrollbar(cv, theme, pal, lay.scrollbar);
         }
@@ -605,7 +605,8 @@ impl TermWindow {
         cv.fill(sb, mix(pal.bg(), 0xffffff, 10));
         if let Some(th) = self.thumb_rect(sb) {
             // The scrollbar belongs to the terminal, so it follows the terminal colors.
-            let color = if self.mouse.sb_drag.is_some() { theme.scrollbar_thumb_active } else { mix(pal.bg(), pal.fg(), 80) };
+            let color =
+                if self.mouse.sb_drag.is_some() { theme.scrollbar_thumb_active } else { mix(pal.bg(), pal.fg(), 80) };
             let m = self.s(2.0);
             cv.fill(Rect::new(th.x + m, th.y + m, th.w - 2 * m, th.h - 2 * m), color);
         }
@@ -659,9 +660,9 @@ impl TermWindow {
             .collect();
         fit_widths(&mut widths, avail);
         let mut tab_x = bar.x;
-        for i in 0..self.tabs.len() {
-            let r = Rect::new(tab_x, tab_y, widths[i] - 1, bar.h - top);
-            tab_x += widths[i];
+        for (i, width) in widths.into_iter().enumerate() {
+            let r = Rect::new(tab_x, tab_y, width - 1, bar.h - top);
+            tab_x += width;
             let active = i == self.active;
             let hovered = self.tab_hover == Some(i);
             let root = self.tabs[i].root;
@@ -772,7 +773,12 @@ impl TermWindow {
         let u = self.scale as f32;
         let cx = r.x as f32 + r.w as f32 / 2.0;
         let cy = r.y as f32 + r.h as f32 / 2.0 + u;
-        let body = Rect::new((cx - 3.0 * u).round() as i32, (cy - 8.0 * u).round() as i32, (6.0 * u).round() as i32, (10.0 * u).round() as i32);
+        let body = Rect::new(
+            (cx - 3.0 * u).round() as i32,
+            (cy - 8.0 * u).round() as i32,
+            (6.0 * u).round() as i32,
+            (10.0 * u).round() as i32,
+        );
         cv.round_rect(body, 3.0 * u, capsule, 255);
         let lw = 1.4 * u;
         let (ox, oy, rad) = (cx, cy - 1.5 * u, 5.0 * u);

@@ -222,13 +222,8 @@ impl KeyCombo {
                 None => ("", s),
             }
         };
-        let mut combo = KeyCombo {
-            ctrl: false,
-            shift: false,
-            alt: false,
-            logo: false,
-            key: KeyName::Char(String::new()),
-        };
+        let mut combo =
+            KeyCombo { ctrl: false, shift: false, alt: false, logo: false, key: KeyName::Char(String::new()) };
         for m in mods.split('+').map(str::trim).filter(|m| !m.is_empty()) {
             match m.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => combo.ctrl = true,
@@ -332,10 +327,11 @@ impl KeyCombo {
             },
             KeyName::Char(want) => {
                 // 1. Unshifted key of the active layout, exact modifiers.
-                if let Key::Character(c) = ev.key_without_modifiers() {
-                    if shift == self.shift && c.to_lowercase() == *want {
-                        return true;
-                    }
+                if let Key::Character(c) = ev.key_without_modifiers()
+                    && shift == self.shift
+                    && c.to_lowercase() == *want
+                {
+                    return true;
                 }
                 // 2. Produced (shifted) character; Shift may be needed to type symbols like '+'.
                 if let Key::Character(c) = &ev.logical_key {
@@ -345,12 +341,12 @@ impl KeyCombo {
                     }
                 }
                 // 3. Physical position for non-latin layouts.
-                if shift == self.shift {
-                    if let Some(c) = physical_char(ev.physical_key) {
-                        let latin = matches!(ev.key_without_modifiers(), Key::Character(ref s) if s.is_ascii());
-                        if !latin && want.len() == 1 && want.starts_with(c) {
-                            return true;
-                        }
+                if shift == self.shift
+                    && let Some(c) = physical_char(ev.physical_key)
+                {
+                    let latin = matches!(ev.key_without_modifiers(), Key::Character(ref s) if s.is_ascii());
+                    if !latin && want.len() == 1 && want.starts_with(c) {
+                        return true;
                     }
                 }
                 false

@@ -5,6 +5,7 @@
 //! can not do on another computer than the desktop's; a pasted path to a picture they take
 //! as the picture.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -54,7 +55,9 @@ pub fn start(
         let _ = proxy.send_event(UserEvent::Upload(id, e));
     };
     let _ = thread::Builder::new().name("upload".into()).spawn(move || {
-        let place = agent.as_ref().map_or_else(|| tr!("this computer", "den här datorn").to_string(), |a| a.label().to_string());
+        let place = agent
+            .as_ref()
+            .map_or_else(|| tr!("this computer", "den här datorn").to_string(), |a| a.label().to_string());
         let (name, data) = match source {
             Source::Clipboard { key } => match clipboard_png() {
                 Some(Ok(png)) => (image_name(), png),
@@ -78,7 +81,7 @@ pub fn start(
             },
         };
         let shown = inbox::clean_name(&name);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let saved = match &agent {
                 Some(a) => a.save(&name, data),
@@ -95,10 +98,9 @@ pub fn start(
         });
         let result = match saved {
             Ok(Ok(path)) => Ok(pty::shell_join(&[path]) + suffix),
-            Ok(Err(e)) => Err(trf!(
-                "Could not copy {shown} to {place}:\n{e}",
-                "Kunde inte kopiera {shown} till {place}:\n{e}",
-            )),
+            Ok(Err(e)) => {
+                Err(trf!("Could not copy {shown} to {place}:\n{e}", "Kunde inte kopiera {shown} till {place}:\n{e}",))
+            },
             Err(_) => Err(trf!("Could not copy {shown} to {place}", "Kunde inte kopiera {shown} till {place}")),
         };
         send(Event::Done { result, busy });
@@ -152,15 +154,28 @@ fn read_file(path: &Path) -> Result<(String, Vec<u8>), String> {
             "{name} är en katalog; bara filer kan kopieras till en annan dator"
         ));
     }
-    if meta.len() > inbox::MAX_SIZE as u64 {
-        return Err(trf!(
+    if !meta.is_file() {
+        return Err(trf!("{name} is not a regular file", "{name} är ingen vanlig fil"));
+    }
+    let too_large = |size| {
+        trf!(
             "{name} is too big to copy ({}, at most {})",
             "{name} är för stor för att kopieras ({}, högst {})",
-            megabytes(meta.len() as usize),
+            megabytes(size),
             megabytes(inbox::MAX_SIZE)
-        ));
+        )
+    };
+    if meta.len() > inbox::MAX_SIZE as u64 {
+        return Err(too_large(meta.len() as usize));
     }
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A file can grow while being copied, and some files report a zero size.
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(inbox::MAX_SIZE as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if data.len() > inbox::MAX_SIZE {
+        return Err(too_large(data.len()));
+    }
     Ok((name, data))
 }
 
@@ -221,6 +236,9 @@ mod tests {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         assert!(read_file(&dir).unwrap_err().starts_with(&format!("{name} ")));
         assert!(read_file(&dir.join("saknas")).is_err());
+        assert!(read_file(Path::new("/dev/null")).is_err());
+        std::fs::File::create(&file).unwrap().set_len(inbox::MAX_SIZE as u64 + 1).unwrap();
+        assert!(read_file(&file).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

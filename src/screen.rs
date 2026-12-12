@@ -458,7 +458,10 @@ mod tests {
     #[test]
     fn restores_modes_titles_and_alternate_screen() {
         let mut a = term(12, 5, VoidListener);
-        feed(&mut a, b"prompt $ vim\r\n\x1b[?1049h\x1b[Hfullscreen\x1b[3;4Hhere\x1b[?1h\x1b=\x1b[?2004h\x1b[?1006h\x1b[?1002h");
+        feed(
+            &mut a,
+            b"prompt $ vim\r\n\x1b[?1049h\x1b[Hfullscreen\x1b[3;4Hhere\x1b[?1h\x1b=\x1b[?2004h\x1b[?1006h\x1b[?1002h",
+        );
         feed(&mut a, b"\x1b[>1u\x1b[5 q\x1b[?25l\x1b]4;1;rgb:12/34/56\x07\x1b[32m");
         let titles = Titles { window: Some("vim a.txt".into()), tab: Some("värd".into()) };
         let (mut b, recorder) = same_after_snapshot(&mut a, &titles);

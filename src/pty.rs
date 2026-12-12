@@ -81,15 +81,9 @@ pub fn spawn(program: &str, args: &[String], cwd: Option<&Path>, size: WinSize, 
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return last_err();
             }
-            for sig in [
-                libc::SIGCHLD,
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-                libc::SIGTERM,
-                libc::SIGALRM,
-                libc::SIGPIPE,
-            ] {
+            for sig in
+                [libc::SIGCHLD, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM, libc::SIGPIPE]
+            {
                 libc::signal(sig, libc::SIG_DFL);
             }
             let mut set: libc::sigset_t = std::mem::zeroed();
@@ -263,13 +257,11 @@ pub fn expand_home(dir: &str) -> PathBuf {
 pub fn shell_join(args: &[String]) -> String {
     let safe = |c: char| c.is_alphanumeric() || "@%+=:,./_-~".contains(c);
     args.iter()
-        .map(|a| {
-            if !a.is_empty() && a.chars().all(safe) {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', r"'\''"))
-            }
-        })
+        .map(
+            |a| {
+                if !a.is_empty() && a.chars().all(safe) { a.clone() } else { format!("'{}'", a.replace('\'', r"'\''")) }
+            },
+        )
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -393,19 +385,19 @@ pub fn process_name(pid: i32) -> Option<String> {
 
 /// The user's login shell: `$SHELL`, the passwd entry or `/bin/sh`.
 pub fn default_shell() -> String {
-    if let Ok(sh) = std::env::var("SHELL") {
-        if !sh.is_empty() {
-            return sh;
-        }
+    if let Ok(sh) = std::env::var("SHELL")
+        && !sh.is_empty()
+    {
+        return sh;
     }
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_shell.is_null() {
-            if let Ok(s) = CStr::from_ptr((*pw).pw_shell).to_str() {
-                if !s.is_empty() {
-                    return s.to_string();
-                }
-            }
+        if !pw.is_null()
+            && !(*pw).pw_shell.is_null()
+            && let Ok(s) = CStr::from_ptr((*pw).pw_shell).to_str()
+            && !s.is_empty()
+        {
+            return s.to_string();
         }
     }
     "/bin/sh".into()
@@ -472,7 +464,10 @@ mod tests {
     fn splits_commands() {
         let words = |s: &str| shell_split(s).map(|w| w.join("|"));
         assert_eq!(words("ssh -p 2222  admin@10.0.0.1").as_deref(), Some("ssh|-p|2222|admin@10.0.0.1"));
-        assert_eq!(words(r#"ssh host 'tail -f x' "a \"b\"" c\ d ''"#).as_deref(), Some(r#"ssh|host|tail -f x|a "b"|c d|"#));
+        assert_eq!(
+            words(r#"ssh host 'tail -f x' "a \"b\"" c\ d ''"#).as_deref(),
+            Some(r#"ssh|host|tail -f x|a "b"|c d|"#)
+        );
         assert_eq!(words("ssh -i ~/.ssh/k host#1").as_deref(), Some("ssh|-i|~/.ssh/k|host#1"));
         for s in ["ssh a; ls", "ssh a | x", "ssh $H", "ssh \"$H\"", "ssh a > f", "ssh 'a", "ssh *", "ssh a # b"] {
             assert_eq!(words(s), None, "{s}");

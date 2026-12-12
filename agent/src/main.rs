@@ -9,6 +9,9 @@
 //! what runs in each terminal, read from /proc here.
 
 #[allow(dead_code)]
+#[path = "../../src/encoding.rs"]
+mod encoding;
+#[allow(dead_code)]
 #[path = "../../src/inbox.rs"]
 mod inbox;
 #[allow(dead_code)]
@@ -23,6 +26,10 @@ mod pty;
 #[allow(dead_code)]
 #[path = "../../src/screen.rs"]
 mod screen;
+
+#[allow(dead_code)]
+#[path = "../../src/queue.rs"]
+mod queue;
 
 mod attach;
 mod scope;
@@ -45,10 +52,9 @@ fn main() {
         Some("--server") => server::run(None),
         Some("--resume") => match args.next().and_then(|a| a.parse().ok()) {
             Some(fd) => server::run(Some(fd)),
-            None => eprintln!("{}", tr!(
-                "zemterm-agent: --resume needs a file",
-                "zemterm-agent: --resume behöver en fil",
-            )),
+            None => {
+                eprintln!("{}", tr!("zemterm-agent: --resume needs a file", "zemterm-agent: --resume behöver en fil",))
+            },
         },
         _ => attach::run(),
     }
@@ -70,7 +76,8 @@ impl Paths {
         let dir = PathBuf::from(home).join(".local/zemterm");
         std::fs::create_dir_all(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let host = host_name().chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+        let host =
+            host_name().chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
         Ok(Paths { dir, host })
     }
 

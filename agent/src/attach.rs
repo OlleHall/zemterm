@@ -40,18 +40,20 @@ fn attach() -> Result<(), String> {
         && scope::in_login(pid)
         && let Err(e) = scope::leave_login(pid)
     {
-        eprintln!("{}", trf!(
-            "zemterm-agent: could not move the server out of the login: {e}",
-            "zemterm-agent: kunde inte flytta servern ur inloggningen: {e}",
-        ));
+        eprintln!(
+            "{}",
+            trf!(
+                "zemterm-agent: could not move the server out of the login: {e}",
+                "zemterm-agent: kunde inte flytta servern ur inloggningen: {e}",
+            )
+        );
     }
     // A newer agent replaces the server first: then it is reached again.
     for _ in 0..5 {
         let mut stream = connect(&paths)?;
-        stream.write_all(&hello.encode()).map_err(|e| trf!(
-            "the server does not answer: {e}",
-            "servern svarar inte: {e}",
-        ))?;
+        stream
+            .write_all(&hello.encode())
+            .map_err(|e| trf!("the server does not answer: {e}", "servern svarar inte: {e}",))?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let mut line = String::new();
         let _ = reader.read_line(&mut line);
@@ -67,7 +69,10 @@ fn attach() -> Result<(), String> {
         let _ = io::copy(&mut reader, &mut io::sink());
         thread::sleep(Duration::from_millis(100));
     }
-    let why = tr!("the server was restarted several times without answering", "servern startades om flera gånger utan att svara");
+    let why = tr!(
+        "the server was restarted several times without answering",
+        "servern startades om flera gånger utan att svara"
+    );
     Err(why.into())
 }
 
@@ -100,7 +105,8 @@ fn start_server(paths: &Paths) -> Result<(), String> {
     let log = paths.path("log");
     // Keep the log small: it starts over when it has grown.
     let big = std::fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20);
-    let log = OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&log).map_err(|e| e.to_string())?;
+    let log =
+        OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&log).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("--server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     // SAFETY: setsid is async-signal-safe.
@@ -110,7 +116,8 @@ fn start_server(paths: &Paths) -> Result<(), String> {
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| trf!("could not start the server: {e}", "kunde inte starta servern: {e}"))?;
+    let mut child =
+        cmd.spawn().map_err(|e| trf!("could not start the server: {e}", "kunde inte starta servern: {e}"))?;
     // Reaped if it ends while this runs (another server won the race).
     thread::spawn(move || child.wait());
     Ok(())

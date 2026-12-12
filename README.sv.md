@@ -101,6 +101,9 @@ När teckenstorleken ändras visas den nya storleken en kort stund mitt i termin
 Flikar kan även dras med musen, stängas med mittenklick och byta namn med dubbelklick.
 Dubbelklick på tom yta i flikraden öppnar ny flik.
 
+Dubbelklicka var som helst i en länk som `https://www.zemware.se` för att markera hela
+adressen, även om den radbryts. Klistra in med mittenknappen eller kopiera med Ctrl+Shift+C.
+
 ## Fliktitlar från skript
 
 Fliken heter automatiskt "katalog : program". Ett program kan sätta flikens namn med samma
@@ -225,7 +228,8 @@ lösenordsdialog via `SSH_ASKPASS` (ksshaskpass i KDE).
 Flikarna lever kvar på värden när fönstret stängs, när anslutningen bryts eller när datorn du sitter
 vid dör, ungefär som i tmux: nästa `zemterm --connect=janeway`, från vilken dator som helst, öppnar
 fönstren igen med samma flikar, samma skärm och samma historik, och program som Claude Code har
-fortsatt att arbeta under tiden.
+fortsatt att arbeta under tiden. Anger du `--group` eller `-e` öppnas de begärda flikarna i ett
+eget fönster bredvid de återställda fönstren.
 
 - **Stänga fönstret** kopplar loss det; flikarna fortsätter på värden. Fliken (Ctrl+Shift+W) eller
   skalet som avslutas tar däremot bort fliken även där. Högerklick på flikraden → "Stäng fönstret och
@@ -237,9 +241,9 @@ fortsatt att arbeta under tiden.
 - **Två datorer samtidigt** fungerar: var och en har sina fönster, och ett nytt `--connect` öppnar
   bara de fönster som ingen visar. En dator som inte svarar längre (som har dött utan att
   anslutningen stängts) ger upp sina fönster när en ny ansluter.
-- **Omstart av värden** avslutar alla program, men fönstren, flikarnas namn och kataloger sparas
-  löpande. Efter en omstart öppnas flikarna igen med nya skal i samma kataloger, och en rad överst
-  säger vad som kördes där.
+- **Omstart av värden** avslutar alla program. Agenten sparar löpande fönstren och varje fliks
+  namn, katalog och teckenkodning. Efter en omstart öppnas flikarna igen med nya skal i samma
+  kataloger, och en rad överst säger vad som kördes där.
 - **Ny version:** när en nyare zemterm ansluter tar dess agent över efter den gamla utan att
   flikarna märker det (andra anslutningar bryts och får ansluta igen). En äldre zemterm kan ansluta
   till en nyare agent men ersätter den inte.
@@ -265,8 +269,9 @@ Ctrl+Shift+V gör detsamma i alla flikar och program när urklipp har en bild me
 lokal flik sparas den lokalt. En fil som dras till en `--connect`-flik kopieras också till värden
 (högst 48 MB, inte kataloger) och får sökvägen där i stället för den lokala.
 
-Filerna sparas i `~/.cache/zemterm/files/` där skalet körs, läsbara bara för dig, och tas bort
-efter ett dygn. Med vanliga ssh-flikar (utan `--connect`) kan zemterm inte kopiera dit.
+Filerna sparas i `~/.cache/zemterm/files/` där skalet körs och är läsbara bara för dig.
+Zemterm och agenten tar bort filer som är äldre än ett dygn vid start, när en ny fil sparas
+och var tionde minut medan de körs. Med vanliga ssh-flikar (utan `--connect`) kan zemterm inte kopiera dit.
 
 ### Profil per värd
 
@@ -275,7 +280,9 @@ bara det som skiljer sig från de vanliga inställningarna. Ändrar du till exem
 eller färgschemat gäller det bara janeway, medan allt annat följer de vanliga inställningarna.
 Skiljer sig inget finns ingen fil. Flikgrupperna är däremot värdens egna och ärver inte de lokala;
 de står i profilen så länge värden har några. Fjärranslutningarna, talläget och språket är
-gemensamma för alla fönster.
+gemensamma för alla fönster. När du sparar uppdateras bara de fält du har ändrat. Om två fönster
+ändrar samma fält gäller den senaste sparningen. Listan med fjärranslutningar och listan med
+flikgrupper räknas som var sitt fält.
 
 ### I KDE-menyn
 
@@ -295,8 +302,10 @@ Categories=System;TerminalEmulator;
 
 Mikrofonen längst till höger i flikraden, Ctrl+Shift+M eller "Talläge" i högerklicksmenyn slår på
 talläget. Flikraden blir grön (även när den annars är dold), och det du säger skrivs i den aktiva
-fliken i fönstret som senast hade fokus när du gör en paus på ungefär en sekund. Det fungerar i allt
-som körs i fliken, även ssh och tmux. Mikrofonen blir röd medan du pratar och orange medan texten tolkas.
+fliken i fönstret som senast hade fokus när du gör en paus på ungefär en sekund. Texten och
+eventuellt Enter går till samma flik även om du byter flik under tiden. Stänger du fliken
+kastas resultatet. Talläget fungerar även i ssh och tmux. Mikrofonen blir röd medan du pratar
+och orange medan texten tolkas.
 
 Varje yttrande skickas till en Whisper-server, och texten rättas sedan av en LLM med ett
 OpenAI-kompatibelt chat completions-API: upplästa tecken blir tecken ("h t t p s kolon snedstreck
@@ -388,17 +397,27 @@ på root-flikar behålls när du byter schema.
 Egna Konsole-scheman (`.colorscheme`) i `~/.local/share/konsole/` eller `~/.local/share/zemterm/`
 läggs till sist i listan.
 
+## Tester
+
+Kör `cargo test --workspace --locked` för enhetstesterna. Bygg med `cargo build --workspace --locked`
+och kör sedan `python3 tests/gui.py` för att testa fönster och agent tillsammans i en separat
+X11-miljö. Testerna använder simulerad ssh och ljudinspelning. De kräver Linux, Python 3, Xvfb,
+xauth, xwininfo, xclip, libXtst och ett typsnitt med fast teckenbredd.
+
 ## Uppbyggnad
 
 | Fil | Innehåll |
 |---|---|
-| `main.rs` | händelseloop, fönster/flikar, kortkommandon, mus, urklipp, menyinnehåll |
+| `main.rs` | händelseloop och programtillstånd |
+| `tabs.rs`, `groups.rs`, `connect.rs` | fönster, flikar, flikgrupper och återanslutning |
+| `commands.rs`, `mouse.rs`, `clipboard.rs`, `menus.rs` | kortkommandon, mus, urklipp och menyinnehåll |
+| `queue.rs` | begränsade skrivköer för terminaler och agentanslutningar |
 | `window.rs` | layout, rendering av rutnät, flikrad, rullningslist |
 | `session.rs`, `pty.rs` | skalprocess, PTY, läs-/skrivtrådar |
 | `encoding.rs` | omkodning mellan PTY och UTF-8 |
 | `font.rs` | typsnittssökning (fontdb), rastrering (swash), reservtypsnitt, glyfcache |
 | `boxdraw.rs` | ramtecken, blocktecken och powerline ritas exakt per cell |
-| `menu.rs`, `dialog.rs` | popupmenyer och dialoger |
+| `menu.rs`, `dialog.rs`, `dialog/` | popupmenyer och dialoger |
 | `lang.rs` | gränssnittets språk: varje text på engelska och svenska |
 | `schemes.rs` | färgscheman, inläsning av Konsoles `.colorscheme`-filer |
 | `remote.rs` | fjärrflikar: ssh-kommandon, hämtning av tmux-sessioner, menyer |
@@ -406,7 +425,7 @@ läggs till sist i listan.
 | `upload.rs`, `inbox.rs` | bilder i urklipp och släppta filer sparas där skalet körs och klistras in som sökväg |
 | `screen.rs` | en terminals skärm, historik och lägen som byte, för att visa den igen |
 | `agent/` | `zemterm-agent`: servern som kör terminalerna på värden och läser /proc där, och det ssh startar |
-| `voice.rs`, `http.rs` | talläget: inspelning, taldetektering, Whisper och LLM-rättning (instruktionerna i `dictation_prompt_*.txt`) |
+| `dictation.rs`, `voice.rs`, `http.rs` | talläget: inspelning, taldetektering, Whisper och LLM-rättning (instruktionerna i `dictation_prompt_*.txt`) |
 | `actions.rs`, `input.rs` | kortkommandon, tangent- och muskodning (xterm) |
 
 Terminalemuleringen (VT-parser, rutnät, historik, markering) kommer från `alacritty_terminal`.

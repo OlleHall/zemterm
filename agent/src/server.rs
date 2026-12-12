@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use crate::lang::{self, tr, trf};
 use crate::proto::{self, AttachHello, Dec, Enc, FromAgent, HostWindow, Owner, ProcInfo, TabMeta, ToAgent, WindowMeta};
 use crate::terms::{self, Saved, Start, Tab};
-use crate::{Paths, inbox, pty, scope};
+use crate::{Paths, inbox, pty, queue, scope};
 
 /// How often the processes of the terminals are looked at.
 const TICK: Duration = Duration::from_millis(300);
@@ -45,12 +45,16 @@ const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// With no terminals and no connections the server ends after this.
 const IDLE: Duration = Duration::from_secs(5);
 /// Version of the file written for `--resume`.
-const RESUME_FORMAT: u32 = 1;
+const RESUME_FORMAT: u32 = 2;
 /// First line of the layout file.
-const LAYOUT_HEADER: &str = "zemterm-layout 2";
+const LAYOUT_HEADER: &str = "zemterm-layout 3";
 
 pub enum Event {
-    Connected { client: u64, out: Out, auth_sock: String },
+    Connected {
+        client: u64,
+        out: Out,
+        auth_sock: String,
+    },
     Msg(u64, ToAgent),
     Disconnected(u64),
     /// The terminal has no more output.
@@ -65,35 +69,31 @@ pub enum Event {
 /// Frames for a connection. Terminal output waits while the connection is far behind.
 #[derive(Clone)]
 pub struct Out {
-    tx: mpsc::Sender<Vec<u8>>,
-    queued: Arc<AtomicUsize>,
+    tx: queue::Sender,
     dead: Arc<AtomicBool>,
     stream: Arc<UnixStream>,
 }
 
 impl Out {
     fn new(stream: UnixStream) -> io::Result<Out> {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = queue::channel(queue::LINK_LIMIT);
         let writer = stream.try_clone()?;
-        let out = Out { tx, queued: Arc::default(), dead: Arc::default(), stream: Arc::new(stream) };
-        let (queued, dead, stream) = (out.queued.clone(), out.dead.clone(), out.stream.clone());
+        let out = Out { tx, dead: Arc::default(), stream: Arc::new(stream) };
+        let (dead, stream) = (out.dead.clone(), out.stream.clone());
         thread::spawn(move || {
             let mut w = BufWriter::with_capacity(1 << 16, writer);
             for frame in rx.iter() {
-                let mut n = frame.len();
-                let mut ok = w.write_all(&frame).is_ok();
+                let mut ok = w.write_all(frame.bytes()).is_ok();
                 // Send what is waiting in one go.
                 while ok {
                     match rx.try_recv() {
                         Ok(f) => {
-                            n += f.len();
-                            ok = w.write_all(&f).is_ok();
+                            ok = w.write_all(f.bytes()).is_ok();
                         },
                         Err(_) => break,
                     }
                 }
                 ok = ok && w.flush().is_ok();
-                queued.fetch_sub(n, Ordering::AcqRel);
                 if !ok {
                     dead.store(true, Ordering::Release);
                     let _ = stream.shutdown(Shutdown::Both);
@@ -108,30 +108,34 @@ impl Out {
         if self.dead.load(Ordering::Acquire) {
             return;
         }
-        let frame = msg.encode();
-        self.queued.fetch_add(frame.len(), Ordering::AcqRel);
-        let _ = self.tx.send(frame);
+        if !self.tx.try_send(msg.encode()) {
+            // Dropping part of a terminal stream would desynchronize the client.
+            self.kick();
+        }
     }
 
     /// Terminal output: waits while the connection is far behind, and drops the connection
     /// when it stays so.
     pub fn send_output(&self, id: u32, data: Vec<u8>) {
         let start = Instant::now();
-        while self.queued.load(Ordering::Acquire) > BEHIND {
+        while self.tx.queued() > BEHIND {
             if self.dead.load(Ordering::Acquire) {
                 return;
             }
             if start.elapsed() > GIVE_UP {
-                eprintln!("{}", tr!(
-                    "zemterm-agent: the connection cannot keep up, disconnecting it",
-                    "zemterm-agent: anslutningen hänger inte med, kopplar ner den",
-                ));
+                eprintln!(
+                    "{}",
+                    tr!(
+                        "zemterm-agent: the connection cannot keep up, disconnecting it",
+                        "zemterm-agent: anslutningen hänger inte med, kopplar ner den",
+                    )
+                );
                 self.kick();
                 return;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        self.send(FromAgent::Output { id, data });
+        self.send(FromAgent::Output { id, data, utf8: true });
     }
 
     /// End the connection (its thread then reports it gone).
@@ -159,10 +163,13 @@ pub fn run(resume: Option<RawFd>) {
                 (Some(s), lock, listener)
             },
             Err(e) => {
-                eprintln!("{}", trf!(
-                    "zemterm-agent: could not take over from the previous server: {e}",
-                    "zemterm-agent: kunde inte ta över efter förra servern: {e}",
-                ));
+                eprintln!(
+                    "{}",
+                    trf!(
+                        "zemterm-agent: could not take over from the previous server: {e}",
+                        "zemterm-agent: kunde inte ta över efter förra servern: {e}",
+                    )
+                );
                 std::process::exit(1);
             },
         },
@@ -177,12 +184,15 @@ pub fn run(resume: Option<RawFd>) {
     let _ = std::env::set_current_dir(crate::home());
     let _ = std::fs::write(paths.path("pid"), format!("{}\n", std::process::id()));
     keep_ssh_agent(&paths);
-    eprintln!("{}", trf!(
-        "zemterm-agent {}: server started (pid {})",
-        "zemterm-agent {}: server startad (pid {})",
-        proto::VERSION,
-        std::process::id(),
-    ));
+    eprintln!(
+        "{}",
+        trf!(
+            "zemterm-agent {}: server started (pid {})",
+            "zemterm-agent {}: server startad (pid {})",
+            proto::VERSION,
+            std::process::id(),
+        )
+    );
     log_signals();
     // Before the terminals start, so that they follow.
     let me = std::process::id();
@@ -201,7 +211,8 @@ pub fn run(resume: Option<RawFd>) {
         }
     }
 
-    let (tx, rx) = mpsc::channel();
+    inbox::start_cleanup();
+    let (tx, rx) = mpsc::sync_channel(128);
     let mut server = Server {
         lock_fd: lock.as_raw_fd(),
         listen_fd: listener.as_raw_fd(),
@@ -309,7 +320,7 @@ fn point_link(link: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(&tmp, link)
 }
 
-fn accept(listener: UnixListener, events: mpsc::Sender<Event>) {
+fn accept(listener: UnixListener, events: mpsc::SyncSender<Event>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
@@ -361,7 +372,7 @@ fn should_upgrade(hello: &AttachHello) -> bool {
 }
 
 /// One connection: the attach handshake, then frames to the server thread.
-fn connection(client: u64, mut stream: UnixStream, events: mpsc::Sender<Event>) {
+fn connection(client: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>) {
     let Ok(read) = stream.try_clone() else { return };
     let mut reader = BufReader::with_capacity(1 << 16, read);
     let Some(hello) = proto::read_frame(&mut reader).ok().flatten().and_then(|b| AttachHello::decode(&b)) else {
@@ -423,7 +434,7 @@ struct PingRound {
 
 struct Server {
     paths: Paths,
-    events: mpsc::Sender<Event>,
+    events: mpsc::SyncSender<Event>,
     _lock: File,
     lock_fd: RawFd,
     listen_fd: RawFd,
@@ -470,7 +481,8 @@ impl Server {
             }
             if self.changed {
                 self.changed = false;
-                let clients: Vec<u64> = self.clients.iter().filter(|(_, c)| c.name.is_some()).map(|(id, _)| *id).collect();
+                let clients: Vec<u64> =
+                    self.clients.iter().filter(|(_, c)| c.name.is_some()).map(|(id, _)| *id).collect();
                 // A connection still waiting for its first state gets it when the others answered.
                 for c in clients {
                     if !self.rounds.iter().any(|r| r.new == c) {
@@ -520,16 +532,16 @@ impl Server {
                 }
                 self.finish_rounds();
             },
-            ToAgent::Open { id, cols, rows, cell_w, cell_h, utf8, cwd, argv } => {
+            ToAgent::Open { id, cols, rows, cell_w, cell_h, encoding, cwd, argv } => {
                 let size = pty::WinSize { cols, rows, cell_width: cell_w, cell_height: cell_h };
-                self.open(client, &out, id, size, utf8, &cwd, &argv, None);
+                self.open(client, &out, id, size, encoding, &cwd, &argv, None);
             },
-            ToAgent::Attach { id, cols, rows, cell_w, cell_h, utf8, cwd } => {
+            ToAgent::Attach { id, cols, rows, cell_w, cell_h, encoding, cwd } => {
                 let size = pty::WinSize { cols, rows, cell_width: cell_w, cell_height: cell_h };
                 if self.tabs.contains_key(&id) {
-                    self.attach(client, &out, id, size, utf8);
+                    self.attach(client, &out, id, size, encoding);
                 } else {
-                    self.open(client, &out, id, size, utf8, &cwd, &[], None);
+                    self.open(client, &out, id, size, encoding, &cwd, &[], None);
                 }
             },
             ToAgent::Detach { id } => {
@@ -538,8 +550,9 @@ impl Server {
                 }
             },
             ToAgent::Input { id, data } => {
-                if owns(self, id) {
-                    self.tabs[&id].input(data);
+                if owns(self, id) && !self.tabs[&id].input(data) {
+                    // Do not accept later keystrokes after losing part of a command.
+                    out.kick();
                 }
             },
             ToAgent::Resize { id, cols, rows, cell_w, cell_h } => {
@@ -548,14 +561,15 @@ impl Server {
                     self.tabs.get_mut(&id).unwrap().resize(size);
                 }
             },
-            ToAgent::Utf8 { id, on } => {
+            ToAgent::Encoding { id, name } => {
                 if owns(self, id) {
-                    self.tabs.get_mut(&id).unwrap().set_utf8(on);
+                    self.tabs.get_mut(&id).unwrap().set_encoding(name);
+                    self.unsaved = true;
                 }
             },
             ToAgent::Close { id } => {
-                let shown = self.tabs.get(&id).map(Tab::shown_by);
-                if shown == Some(Some(client)) || shown == Some(None) {
+                // A failed Open or late Close must never kill a detached terminal.
+                if owns(self, id) {
                     // A shell that ended was reaped, and its pid may be someone else's now.
                     if self.tabs[&id].exited.is_none() {
                         self.tabs[&id].hang_up();
@@ -573,7 +587,9 @@ impl Server {
             ToAgent::Save { req, name, data } => {
                 thread::spawn(move || {
                     let msg = match inbox::save(&name, &data) {
-                        Ok(path) => FromAgent::Saved { req, path: path.to_string_lossy().into_owned(), error: String::new() },
+                        Ok(path) => {
+                            FromAgent::Saved { req, path: path.to_string_lossy().into_owned(), error: String::new() }
+                        },
                         Err(e) => FromAgent::Saved { req, path: String::new(), error: e.to_string() },
                     };
                     out.send(msg);
@@ -615,10 +631,13 @@ impl Server {
             for gone in r.waiting {
                 if let Some(c) = self.clients.get(&gone) {
                     let name = c.name.as_deref().unwrap_or(tr!("a connection", "en anslutning"));
-                    eprintln!("{}", trf!(
-                        "zemterm-agent: {name} does not answer, disconnecting",
-                        "zemterm-agent: {name} svarar inte, kopplar ner",
-                    ));
+                    eprintln!(
+                        "{}",
+                        trf!(
+                            "zemterm-agent: {name} does not answer, disconnecting",
+                            "zemterm-agent: {name} svarar inte, kopplar ner",
+                        )
+                    );
                     c.out.kick();
                 }
                 self.drop_client(gone);
@@ -666,14 +685,24 @@ impl Server {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(&mut self, client: u64, out: &Out, id: u32, size: pty::WinSize, utf8: bool, cwd: &str, argv: &[String], note: Option<String>) {
+    fn open(
+        &mut self,
+        client: u64,
+        out: &Out,
+        id: u32,
+        size: pty::WinSize,
+        encoding: String,
+        cwd: &str,
+        argv: &[String],
+        note: Option<String>,
+    ) {
         if self.tabs.contains_key(&id) {
             let error = tr!("the terminal already exists", "terminalen finns redan").into();
             out.send(FromAgent::Exited { id, code: None, error });
             out.send(FromAgent::Closed { id });
             return;
         }
-        let start = Start { id, size, utf8, cwd, argv, scrollback: self.scrollback, note };
+        let start = Start { id, size, encoding, cwd, argv, scrollback: self.scrollback, note };
         match Tab::spawn(start, Some((client, out.clone())), &self.events) {
             Ok(tab) => {
                 self.tabs.insert(id, tab);
@@ -691,11 +720,14 @@ impl Server {
     }
 
     /// Show terminal `id` on `client`: the picture of it, then its output.
-    fn attach(&mut self, client: u64, out: &Out, id: u32, size: pty::WinSize, utf8: bool) {
+    fn attach(&mut self, client: u64, out: &Out, id: u32, size: pty::WinSize, encoding: String) {
         let by = self.clients.get(&client).and_then(|c| c.name.clone()).unwrap_or_default();
         let tab = self.tabs.get_mut(&id).unwrap();
-        if tab.utf8 != utf8 {
-            tab.set_utf8(utf8);
+        // Old agents only knew the IUTF8 flag. Adopt the requested encoding for
+        // their legacy tabs, otherwise keep the decoder and any incomplete character.
+        if tab.encoding.is_empty() || encoding.is_empty() {
+            tab.set_encoding(encoding);
+            self.unsaved = true;
         }
         tab.resize(size);
         let mut emu = tab.emu.lock().unwrap();
@@ -705,10 +737,10 @@ impl Server {
             old_out.send(FromAgent::Taken { id, by });
         }
         let picture = emu.snapshot();
-        out.send(FromAgent::Opened { id, pid: tab.pid });
+        out.send(FromAgent::Opened { id, pid: tab.pid, encoding: tab.encoding.clone() });
         // In parts: a long scrollback must not make a frame too large.
         for part in picture.chunks(1 << 20) {
-            out.send(FromAgent::Output { id, data: part.to_vec() });
+            out.send_output(id, part.to_vec());
         }
         emu.set_shown(Some((client, out.clone())));
         drop(emu);
@@ -741,7 +773,8 @@ impl Server {
             }
         }
         self.windows.retain(|w| !w.meta.tabs.is_empty());
-        self.windows.extend(new.into_iter().filter(|w| !w.tabs.is_empty()).map(|meta| Win { owner: Some(client), meta }));
+        self.windows
+            .extend(new.into_iter().filter(|w| !w.tabs.is_empty()).map(|meta| Win { owner: Some(client), meta }));
         self.fix_active();
         self.changed = true;
         self.unsaved = true;
@@ -795,8 +828,12 @@ impl Server {
     fn tick(&mut self) {
         self.finish_rounds();
         let now = Instant::now();
-        let gone: Vec<u32> =
-            self.tabs.iter().filter(|(_, t)| t.exited.is_some_and(|at| now - at > EXIT_GRACE)).map(|(id, _)| *id).collect();
+        let gone: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.exited.is_some_and(|at| now - at > EXIT_GRACE))
+            .map(|(id, _)| *id)
+            .collect();
         for id in gone {
             self.remove_tab(id);
         }
@@ -809,7 +846,9 @@ impl Server {
             if info == tab.info || info == ProcInfo::default() {
                 continue;
             }
-            if (&info.shell_cwd, &info.cmdline, info.fg_pgrp) != (&tab.info.shell_cwd, &tab.info.cmdline, tab.info.fg_pgrp) {
+            if (&info.shell_cwd, &info.cmdline, info.fg_pgrp)
+                != (&tab.info.shell_cwd, &tab.info.cmdline, tab.info.fg_pgrp)
+            {
                 self.unsaved = true;
                 self.changed = true;
             }
@@ -840,10 +879,13 @@ impl Server {
         for ext in ["sock", "pid", "layout", "ssh-agent"] {
             let _ = std::fs::remove_file(self.paths.path(ext));
         }
-        eprintln!("{}", tr!(
-            "zemterm-agent: no terminals left, the server exits",
-            "zemterm-agent: inga terminaler kvar, servern avslutas",
-        ));
+        eprintln!(
+            "{}",
+            tr!(
+                "zemterm-agent: no terminals left, the server exits",
+                "zemterm-agent: inga terminaler kvar, servern avslutas",
+            )
+        );
         std::process::exit(0);
     }
 
@@ -864,12 +906,13 @@ impl Server {
                 let Some(tab) = self.tabs.get(&t.id) else { continue };
                 let cmd = if tab.busy() { pty::shell_join(&tab.info.cmdline) } else { String::new() };
                 text.push_str(&format!(
-                    "tab\t{}\t{}\t{}\t{}\t{}\n",
+                    "tab\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     t.id,
                     field(&tab.info.shell_cwd),
                     field(&t.custom),
                     field(&t.group),
-                    field(&cmd)
+                    field(&cmd),
+                    field(&tab.encoding)
                 ));
             }
         }
@@ -885,7 +928,7 @@ impl Server {
     fn restore_layout(&mut self) {
         let Ok(text) = std::fs::read_to_string(self.paths.path("layout")) else { return };
         let mut lines = text.lines();
-        if lines.next() != Some(LAYOUT_HEADER) {
+        if !matches!(lines.next(), Some(LAYOUT_HEADER | "zemterm-layout 2")) {
             return;
         }
         let size = pty::WinSize { cols: 80, rows: 24, cell_width: 0, cell_height: 0 };
@@ -896,7 +939,10 @@ impl Server {
                     owner: None,
                     meta: WindowMeta { tabs: Vec::new(), active: active.parse().unwrap_or(0) },
                 }),
-                ["tab", id, cwd, custom, group, cmd] => {
+                ["tab", id, cwd, custom, group, cmd, rest @ ..] => {
+                    // Layout 2 had no encoding. In that case the first client
+                    // to attach supplies it from its profile.
+                    let encoding = rest.first().copied().unwrap_or_default();
                     let Some(w) = self.windows.last_mut() else { continue };
                     let Ok(id) = id.parse::<u32>() else { continue };
                     if self.tabs.contains_key(&id) {
@@ -906,19 +952,32 @@ impl Server {
                     let note = match (cmd.is_empty(), lang::swedish()) {
                         (true, false) => format!("[The tab was opened again after a restart of {host}]"),
                         (true, true) => format!("[Fliken öppnades igen efter en omstart på {host}]"),
-                        (false, false) => format!("[The tab was opened again after a restart of {host}; it was running: {cmd}]"),
+                        (false, false) => {
+                            format!("[The tab was opened again after a restart of {host}; it was running: {cmd}]")
+                        },
                         (false, true) => format!("[Fliken öppnades igen efter en omstart på {host}; den körde: {cmd}]"),
                     };
-                    let start = Start { id, size, utf8: true, cwd, argv: &[], scrollback: self.scrollback, note: Some(note) };
+                    let start = Start {
+                        id,
+                        size,
+                        encoding: encoding.into(),
+                        cwd,
+                        argv: &[],
+                        scrollback: self.scrollback,
+                        note: Some(note),
+                    };
                     match Tab::spawn(start, None, &self.events) {
                         Ok(tab) => {
                             self.tabs.insert(id, tab);
                             w.meta.tabs.push(TabMeta { id, custom: custom.to_string(), group: group.to_string() });
                         },
-                        Err(e) => eprintln!("{}", trf!(
-                            "zemterm-agent: could not open the tab in {cwd}: {e}",
-                            "zemterm-agent: kunde inte öppna fliken i {cwd}: {e}",
-                        )),
+                        Err(e) => eprintln!(
+                            "{}",
+                            trf!(
+                                "zemterm-agent: could not open the tab in {cwd}: {e}",
+                                "zemterm-agent: kunde inte öppna fliken i {cwd}: {e}",
+                            )
+                        ),
                     }
                 },
                 _ => {},
@@ -928,10 +987,13 @@ impl Server {
         self.fix_active();
         if !self.tabs.is_empty() {
             let tabs = lang::tabs(self.tabs.len());
-            eprintln!("{}", trf!(
-                "zemterm-agent: opened {tabs} again after a restart",
-                "zemterm-agent: öppnade {tabs} igen efter omstart",
-            ));
+            eprintln!(
+                "{}",
+                trf!(
+                    "zemterm-agent: opened {tabs} again after a restart",
+                    "zemterm-agent: öppnade {tabs} igen efter omstart",
+                )
+            );
         }
     }
 
@@ -964,10 +1026,10 @@ impl Server {
             Err(e) => e,
         };
         // Still here: carry on as before.
-        eprintln!("{}", trf!(
-            "zemterm-agent: could not switch to {exe}: {err}",
-            "zemterm-agent: kunde inte byta till {exe}: {err}",
-        ));
+        eprintln!(
+            "{}",
+            trf!("zemterm-agent: could not switch to {exe}: {err}", "zemterm-agent: kunde inte byta till {exe}: {err}",)
+        );
         FAILED.lock().unwrap().push(exe);
         let events = self.events.clone();
         for (id, tab) in &mut self.tabs {
@@ -996,7 +1058,7 @@ impl Server {
                 .u16(tab.size.rows)
                 .u16(tab.size.cell_width)
                 .u16(tab.size.cell_height)
-                .u8(tab.utf8 as u8)
+                .str(&tab.encoding)
                 .u8(tab.exited.is_some() as u8)
                 .bytes(&picture);
         }
@@ -1018,11 +1080,14 @@ impl Server {
                 Ok(tab) => {
                     self.tabs.insert(t.id, tab);
                 },
-                Err(e) => eprintln!("{}", trf!(
-                    "zemterm-agent: could not take over terminal {}: {e}",
-                    "zemterm-agent: kunde inte ta över terminal {}: {e}",
-                    t.id,
-                )),
+                Err(e) => eprintln!(
+                    "{}",
+                    trf!(
+                        "zemterm-agent: could not take over terminal {}: {e}",
+                        "zemterm-agent: kunde inte ta över terminal {}: {e}",
+                        t.id,
+                    )
+                ),
             }
         }
         self.windows = s.windows.into_iter().map(|meta| Win { owner: None, meta }).collect();
@@ -1031,11 +1096,10 @@ impl Server {
         }
         self.windows.retain(|w| !w.meta.tabs.is_empty());
         self.fix_active();
-        eprintln!("{}", trf!(
-            "zemterm-agent: took over {} terminals",
-            "zemterm-agent: tog över {} terminaler",
-            self.tabs.len(),
-        ));
+        eprintln!(
+            "{}",
+            trf!("zemterm-agent: took over {} terminals", "zemterm-agent: tog över {} terminaler", self.tabs.len(),)
+        );
     }
 }
 
@@ -1054,9 +1118,10 @@ fn read_resume(fd: RawFd) -> io::Result<Resume> {
     file.read_to_end(&mut data)?;
     let bad = || io::Error::new(io::ErrorKind::InvalidData, tr!("unknown format", "okänt format"));
     let mut d = Dec { buf: data.get(4..).ok_or_else(bad)? };
-    if d.u8() != Some(1) || d.u32() != Some(RESUME_FORMAT) {
+    if d.u8() != Some(1) {
         return Err(bad());
     }
+    let format = d.u32().filter(|v| matches!(*v, 1 | RESUME_FORMAT)).ok_or_else(bad)?;
     let parse = |d: &mut Dec| -> Option<Resume> {
         let (lock, listen, scrollback) = (d.i32()?, d.i32()?, d.u32()? as usize);
         let windows = d.windows()?;
@@ -1068,7 +1133,11 @@ fn read_resume(fd: RawFd) -> io::Result<Resume> {
                 pid: d.i32()?,
                 master: d.i32()?,
                 size: pty::WinSize { cols: d.u16()?, rows: d.u16()?, cell_width: d.u16()?, cell_height: d.u16()? },
-                utf8: d.u8()? != 0,
+                encoding: if format == 1 {
+                    if d.u8()? != 0 { "UTF-8".into() } else { String::new() }
+                } else {
+                    d.str()?
+                },
                 exited: d.u8()? != 0,
                 picture: d.bytes()?,
             });
@@ -1083,12 +1152,8 @@ fn run_command(argv: &[String], timeout: Duration) -> (Option<i32>, Vec<u8>, Vec
     let Some((program, args)) = argv.split_first() else {
         return (Some(127), Vec::new(), tr!("empty command", "tomt kommando").into());
     };
-    let child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let child =
+        Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return (Some(127), Vec::new(), format!("{program}: {e}").into_bytes()),
