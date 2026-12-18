@@ -54,6 +54,7 @@ impl Ctx<'_> {
 pub enum DialogResult {
     FontSize(f32),
     RenameTab(String),
+    StartProfile(String),
     Font { family: String, size: f32 },
     SettingsFont { family: String, size: f32 },
     Settings(Box<Config>),

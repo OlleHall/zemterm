@@ -5,23 +5,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use winit::window::WindowId;
 
 use crate::actions::Action;
-use crate::config::{GroupTab, TabGroup};
+use crate::config::{Config, GroupTab, TabGroup};
 use crate::dialog::{Dialog, GroupDialog};
 use crate::lang::{tr, trf};
 use crate::menu::MenuItem;
 use crate::session::SessionId;
 use crate::{App, KeyWait, lang, pty, sshkey};
 
-impl App {
+impl Config {
     pub(super) fn find_group(&self, name: &str) -> Option<usize> {
         let name = name.trim();
-        let groups = &self.config.groups;
+        let groups = &self.groups;
         groups
             .iter()
             .position(|g| g.name == name)
             .or_else(|| groups.iter().position(|g| g.name.eq_ignore_ascii_case(name)))
     }
+}
 
+impl App {
     /// Add the tabs of tab group `i` to the window and show the first of them. Returns how
     /// many were opened.
     pub(super) fn open_group(&mut self, wid: WindowId, i: usize) -> usize {
@@ -44,6 +46,7 @@ impl App {
             };
             let cwd = if on_host { PathBuf::from(dir) } else { pty::expand_home(dir) };
             let Some(mut session) = self.spawn_session(wid, Some(cwd), None) else { continue };
+            session.group_origin = Some((group.name.clone(), i));
             if !tab.name.trim().is_empty() {
                 session.group_title = Some(tab.name.trim().to_string());
             }

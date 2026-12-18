@@ -86,7 +86,7 @@ impl App {
         if session.is_none()
             && let Some(name) = self.initial_group.take()
         {
-            match self.find_group(&name) {
+            match self.config.find_group(&name) {
                 Some(i) if self.open_group(wid, i) > 0 => return,
                 Some(_) => {},
                 None => missing_group = Some(name),

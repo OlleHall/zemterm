@@ -8,6 +8,7 @@ mod dictation;
 mod groups;
 mod menus;
 mod mouse;
+mod profile;
 mod tabs;
 
 mod agent;
@@ -53,6 +54,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
+use winit::platform::wayland::EventLoopExtWayland;
 use winit::window::{Icon, UserAttentionType, WindowId};
 
 use crate::actions::{Action, Bindings};
@@ -98,6 +100,8 @@ struct App {
     connect: Option<Connect>,
     /// `--group`: the tab group the first window opens with.
     initial_group: Option<String>,
+    initial_profile: Option<profile::Profile>,
+    wayland: bool,
     /// Tab groups whose ssh tabs wait for the ssh key.
     key_waits: Vec<KeyWait>,
     key_wait_token: u64,
@@ -149,6 +153,7 @@ Usage: zemterm [OPTIONS] [-e COMMAND [ARGUMENTS...]]
       --connect HOST       Run all tabs on HOST (a name under Remote Connections or
                            an ssh destination), with HOST's own profile
       --group NAME         Open the tab group NAME
+      --start-profile NAME Restore a saved window layout and its tabs
   -h, --help               Show this help
   -V, --version            Show the version
 
@@ -162,6 +167,7 @@ Användning: zemterm [FLAGGOR] [-e KOMMANDO [ARGUMENT...]]
       --connect VÄRD       Kör alla flikar på VÄRD (namn under Fjärranslutningar eller
                            ett ssh-mål), med VÄRDens egen profil
       --group NAMN         Öppna flikgruppen NAMN
+      --start-profile NAMN Öppna en sparad fönsterlayout med flikar
   -h, --help               Visa denna hjälp
   -V, --version            Visa version
 
@@ -175,10 +181,11 @@ struct Args {
     command: Option<Vec<String>>,
     connect: Option<String>,
     group: Option<String>,
+    profile: Option<String>,
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { workdir: None, command: None, connect: None, group: None };
+    let mut args = Args { workdir: None, command: None, connect: None, group: None, profile: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -199,6 +206,8 @@ fn parse_args() -> Args {
             },
             "--group" => args.group = it.next().filter(|g| !g.trim().is_empty()),
             s if s.starts_with("--group=") => args.group = Some(s[8..].to_string()).filter(|g| !g.trim().is_empty()),
+            "--start-profile" => args.profile = Some(it.next().unwrap_or_default()),
+            s if s.starts_with("--start-profile=") => args.profile = Some(s[16..].to_string()),
             "-h" | "--help" => {
                 print!("{}", usage());
                 std::process::exit(0);
@@ -232,6 +241,22 @@ fn main() {
             )
         );
     }
+    let initial_profile = args.profile.as_deref().map(|name| {
+        if args.group.is_some() || args.command.is_some() || args.connect.is_some() {
+            eprintln!(
+                "{}",
+                tr!(
+                    "zemterm: --start-profile cannot be combined with --group, --connect or -e",
+                    "zemterm: --start-profile kan inte kombineras med --group, --connect eller -e",
+                )
+            );
+            std::process::exit(2);
+        }
+        profile::Profile::load(name, &config).unwrap_or_else(|err| {
+            eprintln!("zemterm: --start-profile {name}: {err}");
+            std::process::exit(2);
+        })
+    });
     // A connected process uses the host's profile on top of the configuration.
     let target = args.connect.as_deref().map(|c| agent::Target::resolve(c, &config.remotes));
     if let Some(t) = &target {
@@ -301,6 +326,8 @@ fn main() {
         }),
         window_seq: 0,
         initial_group: args.group,
+        initial_profile,
+        wayland: event_loop.is_wayland(),
         key_waits: Vec::new(),
         key_wait_token: 0,
     };
@@ -739,13 +766,18 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.windows.is_empty() {
-            let cwd = self.initial_cwd.take();
-            self.create_window(el, cwd, None);
+            if let Some(profile) = self.initial_profile.take() {
+                self.open_profile(el, profile);
+            } else {
+                let cwd = self.initial_cwd.take();
+                self.create_window(el, cwd, None);
+            }
         }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::ProfileLayout(wid, result) => self.finish_profile(wid, result),
             UserEvent::InputFull(id) => {
                 if let Some((wid, _)) = self.find_session(id) {
                     self.windows.get_mut(&wid).unwrap().show_osd(

@@ -29,6 +29,7 @@ pub type SessionId = u64;
 
 /// Events sent from session threads to the UI thread.
 pub enum UserEvent {
+    ProfileLayout(winit::window::WindowId, Result<Option<String>, String>),
     /// New output is available for the session.
     Wakeup(SessionId),
     InputFull(SessionId),
@@ -163,6 +164,8 @@ pub struct Session {
     pub key_wait: bool,
     /// The tab group command this tab was started with.
     pub group_command: Option<String>,
+    /// Group name and position, so a saved layout can refer to an intact group.
+    pub group_origin: Option<(String, usize)>,
     /// Name given in a tab group; it beats titles set by programs (like an ssh wrapper's).
     pub group_title: Option<String>,
     /// Held because the connection to the agent broke.
@@ -331,6 +334,7 @@ impl Session {
             startup_sent: None,
             key_wait: false,
             group_command: None,
+            group_origin: None,
             group_title: None,
             started: Instant::now(),
             title_cache: RefCell::new((None, String::new())),

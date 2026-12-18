@@ -53,12 +53,14 @@ install -Dm755 target/x86_64-unknown-linux-musl/release/zemterm-agent ~/.local/b
 
 ```
 zemterm [--workdir KATALOG] [--connect VÄRD] [--group NAMN] [-e KOMMANDO [ARGUMENT...]]
+zemterm [--workdir KATALOG] --start-profile NAMN
 ```
 
 ## Högerklicksmenyn
 
 - Kopiera / Klistra in / Markera allt
 - Ny flik, Nytt fönster
+- [Spara startprofil…](#startprofiler)
 - **Teckensnitt och storlek**: Större, Mindre, Ange storlek…, Standardstorlek, snabbval av storlek
   och teckensnitt, Välj teckensnitt… (sökbar lista med förhandsvisning), Spara som standard
 - **Teckenkodning**: UTF-8 samt ISO-8859-x, Windows-125x, KOI8, Shift_JIS, EUC-JP, GBK/GB18030,
@@ -205,6 +207,36 @@ Name=zemterm: Enheter
 Exec=zemterm --group=Enheter
 Icon=utilities-terminal
 ```
+
+## Startprofiler
+
+För ett rutnät med 2×2 fönster kan du öppna det första med `zemterm --group=Enheter`.
+Tryck **Ctrl+Shift+N** tre gånger för att öppna fler fönster i samma instans.
+Lägg till tre flikar i varje nytt fönster med **Ctrl+Shift+T** och placera fönstren.
+Högerklicka i terminalen eller på flikraden, välj **Spara startprofil…** och ange
+`standard`. Bekräfta en gång till om du vill ersätta en befintlig profil.
+
+```sh
+zemterm --start-profile standard
+```
+
+Varje start öppnar en ny uppsättning fönster. Profilen sparar bildskärm, relativ
+position och storlek, aktiv flik och flikarnas ordning. Hela flikgrupper sparas med
+namn så att ändringar i gruppen följer med. Manuellt öppnade SSH-flikar känns
+också igen om hela fönstret matchar exakt en sparad SSH-grupp i samma ordning.
+Övriga flikar öppnas med nya skal. Program som körs och terminalhistorik sparas aldrig.
+
+Profilerna ligger i `~/.config/zemterm/start-profiles/`. I varje `[[window]]` anger
+`rect = [0.0, 0.0, 0.5, 0.5]` den övre vänstra fjärdedelen. Ange `tabs = ["Enheter"]`
+för en grupp eller `tabs = [4]` för fyra skal. Åtgärden för kortkommandon heter
+`save_start_profile`. Startprofiler är lokala och kan inte kombineras med
+`--connect`, `--group` eller `-e`.
+
+Fönsterplaceringen fungerar i X11 och KDE Plasma 6 med Wayland. I KDE används
+ett tillfälligt KWin-skript som behöver `python3-dbus` och `python3-gi`. Då sparas
+synliga fönster från samma instans på det aktuella virtuella skrivbordet och
+rutnätet lämnar plats för paneler. Andra Wayland-skrivbord styr placeringen själva
+och där går det inte att spara layouten.
 
 ## Fönster på en annan dator (--connect)
 

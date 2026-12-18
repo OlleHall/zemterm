@@ -242,6 +242,13 @@ impl App {
                 self.open_group(wid, i);
             },
             Action::SaveTabsAsGroup => self.save_tabs_as_group(wid),
+            Action::SaveStartProfile => {
+                if self.connect.is_none() {
+                    win.menu = None;
+                    win.dialogs.push(Dialog::Input(InputDialog::start_profile()));
+                    win.window.request_redraw();
+                }
+            },
             Action::ManageGroups => {
                 win.menu = None;
                 let profile = self.connect.as_ref().map(|c| c.target.label.as_str());
@@ -303,6 +310,7 @@ impl App {
                 let closed = win.dialogs.pop();
                 match result {
                     DialogResult::FontSize(v) => self.set_tab_font(wid, None, Some(v)),
+                    DialogResult::StartProfile(name) => self.save_start_profile(wid, name),
                     DialogResult::RenameTab(name) => {
                         if let Some(t) = win.active_tab_mut() {
                             t.custom_title = (!name.is_empty()).then_some(name);

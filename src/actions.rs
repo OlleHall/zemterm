@@ -72,6 +72,7 @@ pub enum Action {
     OpenGroup(usize),
     /// Make a tab group of the window's tabs (opens the group dialog with it).
     SaveTabsAsGroup,
+    SaveStartProfile,
     /// Open the tab group dialog.
     ManageGroups,
     /// Turn voice mode on or off.
@@ -117,6 +118,7 @@ const NAMES: &[(&str, Action)] = &[
     ("show_menu", Action::ShowMenu),
     ("tab_groups", Action::ManageGroups),
     ("save_tab_group", Action::SaveTabsAsGroup),
+    ("save_start_profile", Action::SaveStartProfile),
     ("toggle_voice", Action::ToggleVoice),
     ("voice_settings", Action::VoiceSettings),
     ("none", Action::None),

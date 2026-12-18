@@ -8,6 +8,12 @@ use crate::menu::{Menu, MenuItem, MenuKind};
 use crate::{App, dialog, remote};
 
 impl App {
+    fn save_profile_item(&self) -> MenuItem {
+        MenuItem::action(tr!("Save Start Profile…", "Spara startprofil…"), Action::SaveStartProfile)
+            .shortcut(self.bindings.shortcut(&Action::SaveStartProfile))
+            .enabled(self.connect.is_none())
+    }
+
     pub(super) fn context_menu(&mut self, wid: WindowId) -> Vec<MenuItem> {
         let sc = |b: &Bindings, a: &Action| b.shortcut(a);
         let Some(win) = self.windows.get(&wid) else { return Vec::new() };
@@ -98,6 +104,7 @@ impl App {
                 remote::hosts_menu(&self.config.remotes, &self.remotes),
             ),
             MenuItem::submenu(tr!("Open Tab Group", "Öppna flikgrupp"), self.group_items()),
+            self.save_profile_item(),
             MenuItem::action(tr!("New Window", "Nytt fönster"), Action::NewWindow).shortcut(sc(b, &Action::NewWindow)),
             MenuItem::separator(),
             MenuItem::submenu(tr!("Font and Size", "Teckensnitt och storlek"), font_menu),
@@ -147,6 +154,7 @@ impl App {
                 remote::hosts_menu(&self.config.remotes, &self.remotes),
             ),
             MenuItem::submenu(tr!("Open Tab Group", "Öppna flikgrupp"), self.group_items()),
+            self.save_profile_item(),
             MenuItem::action(tr!("Rename…", "Byt namn…"), Action::RenameTab).shortcut(b.shortcut(&Action::RenameTab)),
             MenuItem::separator(),
             MenuItem::action(tr!("Move Left", "Flytta åt vänster"), Action::MoveTabLeft)

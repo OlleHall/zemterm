@@ -53,12 +53,14 @@ install -Dm755 target/x86_64-unknown-linux-musl/release/zemterm-agent ~/.local/b
 
 ```
 zemterm [--workdir DIR] [--connect HOST] [--group NAME] [-e COMMAND [ARGUMENTS...]]
+zemterm [--workdir DIR] --start-profile NAME
 ```
 
 ## The context menu
 
 - Copy / Paste / Select All
 - New Tab, New Window
+- [Save Start Profile…](#start-profiles)
 - **Font and Size**: Bigger, Smaller, Set Size…, Default Size, quick choices of size and font,
   Choose Font… (a searchable list with a preview), Save as Default
 - **Character Encoding**: UTF-8 and ISO-8859-x, Windows-125x, KOI8, Shift_JIS, EUC-JP, GBK/GB18030,
@@ -205,6 +207,34 @@ Name=zemterm: Devices
 Exec=zemterm --group=Devices
 Icon=utilities-terminal
 ```
+
+## Start profiles
+
+To start with a 2×2 grid, open the first window with `zemterm --group=Devices`.
+Use **Ctrl+Shift+N** three times to add windows to the same instance. Add three
+tabs to each new window with **Ctrl+Shift+T** and arrange the windows. Right-click
+the terminal or tab bar, choose **Save Start Profile…** and enter `standard`.
+Confirm a second time to replace an existing profile.
+
+```sh
+zemterm --start-profile standard
+```
+
+Each launch opens a new set of windows. The profile stores the screen, relative
+position and size, active tab and tab layout. Intact tab groups are stored by name
+and follow changes to the group. Manually opened SSH sessions also qualify if the
+entire window matches exactly one saved SSH group in order. Other tabs open as
+fresh shells. Running programs and scrollback are never saved.
+
+Profiles are stored in `~/.config/zemterm/start-profiles/`. In each `[[window]]`,
+`rect = [0.0, 0.0, 0.5, 0.5]` is the top left quarter. Use `tabs = ["Devices"]`
+for a group or `tabs = [4]` for four shells. The shortcut action is `save_start_profile`.
+Start profiles are local and cannot be combined with `--connect`, `--group` or `-e`.
+
+Window placement works on X11 and KDE Plasma 6 Wayland. On KDE it uses a temporary
+KWin script and needs `python3-dbus` and `python3-gi`. It includes visible windows of
+this instance on the current virtual desktop and leaves space for panels. Other
+Wayland desktops control placement themselves and cannot save layouts.
 
 ## A window on another computer (--connect)
 

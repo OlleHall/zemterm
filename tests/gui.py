@@ -244,6 +244,72 @@ echo "$1" >> "$HOME/started"
         self.assertTrue(original.issubset(self.shells()))
         self.assertTrue(any("LogTab" in title for title in windows().values()))
 
+    def test_start_profile_round_trip(self):
+        self.script("ssh", """#!/bin/sh
+if [ "$1" = "-G" ]; then echo 'addkeystoagent no'; exit; fi
+echo "$1" >> "$HOME/started"
+""")
+        self.config.write_text(
+            'shell="/bin/sh"\n[[keybindings]]\nkeys="F8"\naction="save_start_profile"\n'
+            '[[group]]\nname="Servers"\n' +
+            ''.join(f'[[group.tab]]\nname="Server{i}"\ncommand="ssh test{i}"\n' for i in range(4))
+        )
+        proc = self.launch(client, "--group=Servers")
+        first = wait_for(lambda: next(iter(windows()), None))
+        started = self.home / "started"
+        wait_for(lambda: started.exists() and len(started.read_text().splitlines()) == 4)
+        grid = [(0, 0), (600, 0), (0, 450), (600, 450)]
+        ids = [first]
+        for _ in range(3):
+            shortcut(first, "n")
+            win = wait_for(lambda: next(iter(windows().keys() - set(ids)), None))
+            ids.append(win)
+            for _ in range(3):
+                shortcut(win, "t")
+        display = c.c_void_p(x11.XOpenDisplay(None))
+        for win, (x, y) in zip(ids, grid):
+            x11.XMoveResizeWindow(display, c.c_ulong(win), x, y, 600, 450)
+        x11.XSync(display, False)
+        x11.XCloseDisplay(display)
+        press(first, "F8")
+        press(first, "Return")
+        profile = self.config.parent / "start-profiles/standard.toml"
+        wait_for(profile.exists)
+        saved = profile.read_text()
+        self.assertIn("Servers", saved)
+        self.assertNotIn("ssh", saved)
+        self.assertEqual(saved.count("tabs = [4]"), 3)
+        stop(proc)
+        wait_for(lambda: not windows())
+
+        # A profile follows changes to the group, without copying shell commands.
+        self.config.write_text(self.config.read_text().replace("test0", "changed"))
+        started.unlink()
+        self.launch(client, "--start-profile", "standard")
+        wait_for(lambda: len(windows()) == 4)
+        wait_for(lambda: started.exists() and len(started.read_text().splitlines()) == 4)
+        self.assertCountEqual(started.read_text().splitlines(), ["changed", "test1", "test2", "test3"])
+        rectangles = {}
+        for win, title in windows().items():
+            info = sp.check_output(["xwininfo", "-id", hex(win)], text=True)
+            x, y, w, h = (int(re.search(key + r":\s+(\d+)", info)[1])
+                          for key in ["Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"])
+            self.assertEqual((w, h), (600, 450))
+            rectangles[x, y] = title
+        self.assertCountEqual(rectangles, grid)
+        self.assertIn("Server0", rectangles[0, 0])
+
+    def test_invalid_start_profile(self):
+        directory = self.config.parent / "start-profiles"
+        directory.mkdir()
+        (directory / "broken.toml").write_text('[[window]]\nrect=[0,0,1,1]\ntabs=[1,"Missing"]\n')
+        for args in [("--start-profile",), ("--start-profile=../bad",), ("--start-profile=missing",),
+                     ("--start-profile=broken",), ("--start-profile", "broken", "--group", "Servers")]:
+            result = sp.run([client, *args], env=self.env, capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 2, args)
+            self.assertIn(b"--start-profile", result.stderr)
+        self.assertFalse(windows())
+
     def test_ssh_fallback_keeps_arguments(self):
         self.env["ZEMTERM_AGENT"] = str(self.home / "missing")
         self.launch(client, "--connect=demo", "-e", "printf", "a b")

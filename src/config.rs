@@ -341,7 +341,7 @@ fn header() -> &'static str {
 # font_size_dialog, font_picker, save_font_default, scroll_line_up, scroll_line_down,
 # scroll_page_up, scroll_page_down, scroll_top, scroll_bottom, clear_scrollback,
 # clear_and_reset, toggle_tab_position, settings, fullscreen, show_menu, toggle_voice,
-# voice_settings, tab_groups, save_tab_group, none
+# voice_settings, tab_groups, save_tab_group, save_start_profile, none
 
 ",
         "\
@@ -360,7 +360,7 @@ fn header() -> &'static str {
 # font_size_dialog, font_picker, save_font_default, scroll_line_up, scroll_line_down,
 # scroll_page_up, scroll_page_down, scroll_top, scroll_bottom, clear_scrollback,
 # clear_and_reset, toggle_tab_position, settings, fullscreen, show_menu, toggle_voice,
-# voice_settings, tab_groups, save_tab_group, none
+# voice_settings, tab_groups, save_tab_group, save_start_profile, none
 
 "
     )

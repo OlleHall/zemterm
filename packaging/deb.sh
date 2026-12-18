@@ -72,7 +72,7 @@ Maintainer: $maintainer
 Installed-Size: $size
 Depends: libc6 (>= $glibc), libgcc-s1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: libwayland-client0, libwayland-cursor0, openssh-client, fontconfig
-Suggests: alsa-utils, tmux
+Suggests: alsa-utils, tmux, python3-dbus, python3-gi
 Section: x11
 Priority: optional
 Homepage: https://github.com/OlleHall/zemterm

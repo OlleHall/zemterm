@@ -6,10 +6,11 @@ use crate::canvas::{Canvas, Rect, draw_text_in};
 use crate::config::{self};
 use crate::lang::{tr, trf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum InputKind {
     FontSize,
     RenameTab,
+    StartProfile { overwrite: Option<String> },
 }
 
 pub struct InputDialog {
@@ -51,8 +52,20 @@ impl InputDialog {
         }
     }
 
+    pub fn start_profile() -> InputDialog {
+        InputDialog {
+            kind: InputKind::StartProfile { overwrite: None },
+            title: tr!("Save Start Profile", "Spara startprofil").into(),
+            label: tr!("Profile name for this window layout", "Profilnamn för den här fönsterlayouten").into(),
+            field: TextField::new("standard"),
+            error: None,
+            ok_rect: Rect::default(),
+            cancel_rect: Rect::default(),
+        }
+    }
+
     fn submit(&mut self) -> Outcome {
-        match self.kind {
+        match &mut self.kind {
             InputKind::FontSize => match config::parse_size(&self.field.text) {
                 Some(v) => Outcome::Done(DialogResult::FontSize(v)),
                 None => {
@@ -64,6 +77,24 @@ impl InputDialog {
                     ));
                     Outcome::Redraw
                 },
+            },
+            InputKind::StartProfile { overwrite } => {
+                let name = self.field.text.trim();
+                match crate::profile::path(name) {
+                    Err(e) => self.error = Some(e),
+                    Ok(path) if path.exists() && overwrite.as_deref() != Some(name) => {
+                        *overwrite = Some(name.to_string());
+                        self.error = Some(
+                            tr!(
+                                "Replace existing profile? Press OK again.",
+                                "Ersätta befintlig profil? Tryck OK igen."
+                            )
+                            .into(),
+                        );
+                    },
+                    Ok(_) => return Outcome::Done(DialogResult::StartProfile(name.to_owned())),
+                }
+                Outcome::Redraw
             },
             InputKind::RenameTab => Outcome::Done(DialogResult::RenameTab(self.field.text.trim().to_string())),
         }
@@ -94,6 +125,9 @@ impl InputDialog {
             }
         }
         if self.field.key(ev, mods) {
+            if let InputKind::StartProfile { overwrite } = &mut self.kind {
+                *overwrite = None;
+            }
             self.error = None;
             Outcome::Redraw
         } else {

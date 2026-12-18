@@ -272,6 +272,7 @@ pub struct TermWindow {
     /// (history, display offset, rows) of the last rendered frame, for scrollbar hit tests.
     pub sb_state: (usize, usize, usize),
     title: String,
+    pub layout_marker: bool,
     drawn_titles: Vec<String>,
     ime_area: (i32, i32, i32, i32),
     /// Short notice drawn in the middle of the terminal, when it was shown and for how long.
@@ -319,6 +320,7 @@ impl TermWindow {
             fullscreen: false,
             sb_state: (0, 0, 0),
             title: String::new(),
+            layout_marker: false,
             drawn_titles: Vec::new(),
             ime_area: (0, 0, 0, 0),
             osd: None,
@@ -485,7 +487,21 @@ impl TermWindow {
             || self.tabs.iter().zip(&self.drawn_titles).any(|(t, d)| t.title() != *d)
     }
 
+    /// KWin can only see the process id and caption, not the winit window id.
+    pub fn mark_layout(&mut self, marker: Option<&str>) {
+        self.layout_marker = marker.is_some();
+        if let Some(title) = marker {
+            self.window.set_title(title);
+        } else {
+            self.title.clear();
+            self.update_title();
+        }
+    }
+
     pub fn update_title(&mut self) {
+        if self.layout_marker {
+            return;
+        }
         let app = match &self.host {
             Some(h) => format!("zemterm @ {h}"),
             None => "zemterm".into(),
