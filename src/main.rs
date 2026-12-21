@@ -135,10 +135,8 @@ struct Connect {
     plain: Option<String>,
     /// The windows on the host, as the agent last told.
     host_windows: Vec<proto::HostWindow>,
-    /// Only the implicit first shell can give way to a restored window.
-    placeholder: Option<SessionId>,
-    /// The first connection is up and the host's windows were opened.
-    restored: bool,
+    /// What to restore on the first reply from the host.
+    restore: Option<connect::Restore>,
     /// The windows last told to the agent.
     sent_layout: Option<Vec<proto::WindowMeta>>,
 }
@@ -320,8 +318,11 @@ fn main() {
             ready: false,
             plain: None,
             host_windows: Vec::new(),
-            placeholder: None,
-            restored: false,
+            restore: Some(if args.group.is_some() {
+                connect::Restore::Group
+            } else {
+                connect::Restore::All { placeholder: None }
+            }),
             sent_layout: None,
         }),
         window_seq: 0,

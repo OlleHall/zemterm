@@ -107,8 +107,11 @@ impl App {
             }
             return;
         };
-        if implicit && let Some(c) = self.connect.as_mut().filter(|c| !c.restored) {
-            c.placeholder = Some(session.id);
+        if implicit
+            && let Some(crate::connect::Restore::All { placeholder }) =
+                self.connect.as_mut().and_then(|c| c.restore.as_mut())
+        {
+            *placeholder = Some(session.id);
         }
         let win = self.windows.get_mut(&wid).unwrap();
         win.tabs.push(session);

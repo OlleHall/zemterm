@@ -449,8 +449,8 @@ fn local_agent() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// FNV-1a: names the agent version on the host, so a changed binary is uploaded again.
-fn fingerprint(data: &[u8]) -> String {
+/// FNV-1a for cache keys, including the agent binary installed on the host.
+pub(super) fn fingerprint(data: &[u8]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
         h ^= b as u64;

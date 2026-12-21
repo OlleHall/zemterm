@@ -232,17 +232,101 @@ echo "$1" >> "$HOME/started"
         wait_for(lambda: len(started.read_text().splitlines()) == 2)
         self.assertEqual(started.read_text().splitlines(), ["one", "two"])
 
-    def test_requested_group_survives_restore(self):
+    def test_connect_group_only_opens_requested_window(self):
         profile = self.config.parent / "hosts/demo.toml"
-        profile.write_text('[[group]]\nname="Logs"\n[[group.tab]]\nname="LogTab"\ncommand="echo yes > ran"\n')
+        profile.write_text(
+            '[[group]]\nname="Standard"\n[[group.tab]]\nname="LogTab"\ncommand="echo yes > ran"\n'
+            '[[group.tab]]\nname="Second"\n[[group.tab]]\n[[group.tab]]\n'
+        )
         proc, win = self.connect()
+        for count in (2, 3):
+            shortcut(win, "n")
+            wait_for(lambda: len(windows()) == count and len(self.shells()) == count)
         original = self.shells()
+        for other in windows().keys() - {win}:
+            shortcut(other, "q")
+            wait_for(lambda: other not in windows())
         self.close(proc, win)
-        self.connect("--group=Logs")
+        _, group = self.connect("--group", "Standard")
         wait_for(lambda: (self.home / "ran").exists())
+        self.assertEqual(len(windows()), 1)
+        self.assertIn("LogTab", windows()[group])
+        self.assertEqual(len(self.shells()), 7)
+        self.assertTrue(original.issubset(self.shells()))
+
+        # A plain connection can still restore all three detached windows.
+        self.launch(client, "--connect=demo")
+        wait_for(lambda: len(windows()) == 4)
+        self.assertTrue(original.issubset(self.shells()))
+
+    def test_connect_group_resumes_detached_tabs_once(self):
+        profile = self.config.parent / "hosts/demo.toml"
+        profile.write_text(
+            '[[group]]\nname="Standard"\n[[group.tab]]\nname="First"\ncommand="echo start >> runs"\n'
+            '[[group.tab]]\nname="Second"\n[[group.tab]]\n[[group.tab]]\n'
+        )
+        proc, win = self.connect("--group=Standard")
+        runs = self.home / "runs"
+        wait_for(lambda: runs.exists() and len(self.shells()) == 4)
+        original = self.shells()
+        press(win, "Alt_L", "2")
+        wait_for(lambda: "Second" in windows()[win])
+        self.close(proc, win)
+
+        # A previous client did not keep terminal IDs. The two saved tab
+        # names and their order identify this group without the local cache.
+        self.env["XDG_CACHE_HOME"] = str(self.home / "empty-cache")
+        _, win = self.connect("--group=Standard")
+        wait_for(lambda: "Second" in windows().get(win, "") or len(self.shells()) > 4)
+        self.assertEqual(self.shells(), original)
+        self.assertIn("Second", windows()[win])
+        self.assertEqual(runs.read_text(), "start\n")
+        self.assertEqual(len(windows()), 1)
+
+    def test_connect_group_does_not_take_active_window(self):
+        profile = self.config.parent / "hosts/demo.toml"
+        profile.write_text('[[group]]\nname="Logs"\n[[group.tab]]\nname="LogTab"\ncommand="echo start >> runs"\n')
+        runs = self.home / "runs"
+        proc, first = self.connect("--group=Logs")
+        wait_for(runs.exists)
+        original = self.shells()
+        self.launch(client, "--connect=demo", "--group=Logs")
+        wait_for(lambda: len(runs.read_text().splitlines()) == 2)
+        self.assertIsNone(proc.poll())
+        self.assertIn(first, windows())
+        self.assertEqual(len(windows()), 2)
         self.assertEqual(len(self.shells()), 2)
         self.assertTrue(original.issubset(self.shells()))
-        self.assertTrue(any("LogTab" in title for title in windows().values()))
+
+    def test_connect_group_respects_edited_commands(self):
+        profile = self.config.parent / "hosts/demo.toml"
+        profile.write_text('[[group]]\nname="Logs"\n[[group.tab]]\nname="LogTab"\ncommand="echo old > ran"\n')
+        proc, win = self.connect("--group=Logs")
+        ran = self.home / "ran"
+        wait_for(ran.exists)
+        self.close(proc, win)
+        profile.write_text(profile.read_text().replace("old", "new"))
+        self.connect("--group=Logs")
+        wait_for(lambda: ran.read_text().strip() == "new")
+        self.assertEqual(len(windows()), 1)
+        self.assertEqual(len(self.shells()), 2)
+
+    def test_connect_group_distinguishes_unnamed_tabs_from_other_shells(self):
+        profile = self.config.parent / "hosts/demo.toml"
+        profile.write_text('[[group]]\nname="Test"\n[[group.tab]]\ncommand="echo started >> runs; sleep 60"\n')
+        proc, win = self.connect()
+        self.close(proc, win)
+        proc, win = self.connect("--group=Test")
+        wait_for(lambda: "sleep" in windows()[win])
+        original = self.shells()
+        self.assertEqual(len(original), 2)
+        self.close(proc, win)
+
+        _, win = self.connect("--group=Test")
+        wait_for(lambda: "sleep" in windows()[win])
+        self.assertEqual(self.shells(), original)
+        self.assertEqual((self.home / "runs").read_text(), "started\n")
+        self.assertEqual(len(windows()), 1)
 
     def test_start_profile_round_trip(self):
         self.script("ssh", """#!/bin/sh

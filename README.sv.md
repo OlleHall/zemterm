@@ -260,8 +260,17 @@ lösenordsdialog via `SSH_ASKPASS` (ksshaskpass i KDE).
 Flikarna lever kvar på värden när fönstret stängs, när anslutningen bryts eller när datorn du sitter
 vid dör, ungefär som i tmux: nästa `zemterm --connect=janeway`, från vilken dator som helst, öppnar
 fönstren igen med samma flikar, samma skärm och samma historik, och program som Claude Code har
-fortsatt att arbeta under tiden. Anger du `--group` eller `-e` öppnas de begärda flikarna i ett
-eget fönster bredvid de återställda fönstren.
+fortsatt att arbeta under tiden. Med `-e` öppnas kommandot i ett eget fönster bredvid de återställda.
+
+Med `zemterm --connect=janeway --group=Loggar` öppnas bara **ett fönster**. Om samma
+grupp finns kvar frånkopplad återansluter zemterm till flikarna och deras program utan att
+köra startkommandona igen. Övriga fönster kan du öppna via **Fönster på janeway** vid
+nyfliksknappen. Om gruppen har ändrats, redan visas någonstans eller inte kan identifieras
+öppnas den med nya flikar.
+
+Zemterm kommer ihåg gruppens terminalnummer i `~/.cache/zemterm/groups/` på klienten.
+Utan den informationen kan en grupp kännas igen på flikarnas sparade namn och ordning
+om minst en flik har ett namn och det bara finns en möjlig matchning.
 
 - **Stänga fönstret** kopplar loss det; flikarna fortsätter på värden. Fliken (Ctrl+Shift+W) eller
   skalet som avslutas tar däremot bort fliken även där. Högerklick på flikraden → "Stäng fönstret och

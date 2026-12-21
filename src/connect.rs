@@ -1,3 +1,6 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,11 +9,60 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
 use crate::actions::Action;
+use crate::config::TabGroup;
 use crate::lang::{tr, trf};
 use crate::menu::MenuItem;
 use crate::session::{Session, SessionId};
 use crate::window::TermWindow;
-use crate::{App, agent, lang, proto, remote};
+use crate::{App, Connect, agent, lang, proto, remote};
+
+pub(super) enum Restore {
+    /// Only the implicit first shell can give way to a restored window.
+    All { placeholder: Option<SessionId> },
+    /// An explicit --group may only resume that group.
+    Group,
+}
+
+fn same_titles(group: &TabGroup, layout: &proto::WindowMeta) -> bool {
+    group.tabs.len() == layout.tabs.len()
+        && group.tabs.iter().zip(&layout.tabs).all(|(tab, saved)| tab.name.trim() == saved.group)
+}
+
+/// Agents store tab titles but not the group name or startup commands. Keep
+/// the terminal IDs of the last launch locally, keyed by destination and
+/// group. A changed group must run its new commands in fresh terminals.
+struct GroupCache {
+    file: PathBuf,
+    version: String,
+}
+
+impl GroupCache {
+    fn new(target: &agent::Target, group: &TabGroup) -> Option<Self> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))?;
+        let key = agent::fingerprint(&serde_json::to_vec(&(&target.host, &group.name)).ok()?);
+        let version = agent::fingerprint(&serde_json::to_vec(group).ok()?);
+        Some(Self { file: base.join("zemterm/groups").join(key), version })
+    }
+
+    fn read(&self) -> Option<(String, Vec<u32>)> {
+        serde_json::from_slice(&fs::read(&self.file).ok()?).ok()
+    }
+
+    fn remember(&self, ids: &[u32]) -> std::io::Result<()> {
+        let tmp = self.file.with_extension(std::process::id().to_string());
+        fs::create_dir_all(self.file.parent().unwrap())?;
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let data = serde_json::to_vec(&(&self.version, ids))?;
+        let result = f.write_all(&data).and_then(|_| fs::rename(&tmp, &self.file));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
 
 impl App {
     /// The connection to the agent of a --connect host, connecting (again) when needed.
@@ -25,8 +77,8 @@ impl App {
         c.generation += 1;
         c.ready = false;
         c.sent_layout = None;
-        // The first connection waits with new tabs until it is known what the host kept.
-        let hold = !c.restored;
+        // Only wait with new tabs when restoring windows from the host.
+        let hold = c.restore.is_some();
         let client =
             agent::Client::connect(&c.target, c.generation, self.config.scrollback_lines, hold, self.proxy.clone());
         c.client = Some(client.clone());
@@ -63,9 +115,8 @@ impl App {
                         win.hide_osd();
                     }
                 }
-                if !c.restored {
-                    c.restored = true;
-                    self.restore_windows(el);
+                if let Some(restore) = c.restore.take() {
+                    self.restore_windows(el, restore);
                 }
                 self.refresh_menus();
             },
@@ -90,8 +141,7 @@ impl App {
             agent::Event::Plain(why) => {
                 c.plain = Some(why.clone());
                 c.client = None;
-                c.restored = true;
-                c.placeholder = None;
+                c.restore = None;
                 // Start the tabs again, now with ssh.
                 let tabs: Vec<(WindowId, usize)> = self
                     .windows
@@ -148,35 +198,90 @@ impl App {
         }
     }
 
-    /// The first connection is up: the windows the host kept (closed, or shown by a computer
-    /// that is gone) open again. Only replace an implicit, otherwise empty window.
-    fn restore_windows(&mut self, el: &ActiveEventLoop) {
-        let Some(c) = self.connect.as_mut() else { return };
-        let placeholder = c.placeholder.take();
+    /// The first connection is up. Discard queued opens and startup commands
+    /// only for tabs replaced by existing terminals on the host.
+    fn restore_windows(&mut self, el: &ActiveEventLoop, restore: Restore) {
+        let Some(c) = self.connect.as_ref() else { return };
         let Some(client) = c.client.clone() else { return };
-        let keep: Vec<proto::HostWindow> =
-            c.host_windows.iter().filter(|w| w.owner == proto::Owner::Nobody).cloned().collect();
-        if keep.is_empty() {
-            client.release(&[]);
-            return;
-        }
-        let reuse = placeholder
-            .and_then(|id| self.find_session(id))
-            .map(|(wid, _)| wid)
-            .filter(|wid| self.windows[wid].tabs.len() == 1);
+        let (reuse, keep) = match restore {
+            Restore::Group => {
+                let Some((wid, layout)) = self.detached_group(c) else {
+                    client.release(&[]);
+                    return;
+                };
+                (Some(wid), vec![layout.clone()])
+            },
+            Restore::All { placeholder } => {
+                let keep: Vec<_> = c
+                    .host_windows
+                    .iter()
+                    .filter(|w| w.owner == proto::Owner::Nobody)
+                    .map(|w| w.layout.clone())
+                    .collect();
+                let reuse = placeholder
+                    .and_then(|id| self.find_session(id))
+                    .map(|(wid, _)| wid)
+                    .filter(|wid| !keep.is_empty() && self.windows[wid].tabs.len() == 1);
+                (reuse, keep)
+            },
+        };
         let given_up: Vec<SessionId> =
             reuse.map(|wid| self.windows[&wid].tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
         client.release(&given_up);
         let mut keep = keep.into_iter();
         if let Some(wid) = reuse {
             let first = keep.next().unwrap();
-            self.fill_window(el, wid, &first.layout, true);
+            self.fill_window(el, wid, &first, true);
         }
-        for w in keep {
+        for layout in keep {
             if let Some(wid) = self.new_window(el) {
-                self.fill_window(el, wid, &w.layout, false);
+                self.fill_window(el, wid, &layout, false);
             }
         }
+    }
+
+    fn detached_group<'a>(&self, c: &'a Connect) -> Option<(WindowId, &'a proto::WindowMeta)> {
+        let win = self.windows.values().find(|w| w.seq == 1)?;
+        let (name, _) = win.tabs.first()?.group_origin.as_ref()?;
+        let group = &self.config.groups[self.config.find_group(name)?];
+        // The user may already have edited the tabs while ssh connected.
+        if win.tabs.len() != group.tabs.len()
+            || !win
+                .tabs
+                .iter()
+                .enumerate()
+                .all(|(i, tab)| tab.group_origin.as_ref().is_some_and(|(g, j)| g == name && *j == i))
+        {
+            return None;
+        }
+        let cache = GroupCache::new(&c.target, group);
+        let saved = cache.as_ref().and_then(GroupCache::read);
+        let mut detached = c.host_windows.iter().filter(|w| w.owner == proto::Owner::Nobody).map(|w| &w.layout);
+        if let (Some(cache), Some((last, ids))) = (&cache, &saved)
+            && *last == cache.version
+            && ids.len() == group.tabs.len()
+            && let Some(layout) = detached.find(|w| w.tabs.iter().map(|t| t.id).eq(ids.iter().copied()))
+        {
+            return Some((win.window.id(), layout));
+        }
+        let found = if saved.is_none() && group.tabs.iter().any(|t| !t.name.trim().is_empty()) {
+            // Older clients have no ID record. Only use unambiguous group
+            // titles, never a tab count or a title provided by a program.
+            let mut matching = detached.filter(|w| same_titles(group, w));
+            matching.next().filter(|w| {
+                matching.next().is_none() && self.config.groups.iter().filter(|g| same_titles(g, w)).count() == 1
+            })
+        } else {
+            None
+        };
+        if let Some(cache) = cache {
+            let ids: Vec<_> = match found {
+                Some(layout) => layout.tabs.iter().map(|t| t.id).collect(),
+                None => win.tabs.iter().filter_map(|t| t.remote).collect(),
+            };
+            let _ = cache.remember(&ids);
+        }
+        Some((win.window.id(), found?))
     }
 
     /// Show the terminals of a window of the host in window `wid` (instead of its tabs, with

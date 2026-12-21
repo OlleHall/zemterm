@@ -258,8 +258,18 @@ password dialog through `SSH_ASKPASS` (ksshaskpass in KDE).
 The tabs live on on the host when the window is closed, when the connection breaks or when the
 computer you sit at dies, much like in tmux: the next `zemterm --connect=janeway`, from any
 computer, opens the windows again with the same tabs, the same screen and the same scrollback, and
-programs like Claude Code have kept working in the meantime. If you specify `--group` or `-e`,
-the requested tabs open in their own window alongside the restored windows.
+programs like Claude Code have kept working in the meantime. With `-e`, the command opens
+in its own window alongside the restored windows.
+
+`zemterm --connect=janeway --group=Logs` opens **one window**. If the same group is
+detached, zemterm resumes its tabs and running programs without repeating the startup
+commands. Other windows remain available under **Windows on janeway** next to the new
+tab button. If the group has changed, is already displayed or cannot be identified,
+zemterm opens fresh tabs.
+
+Zemterm remembers the group's terminal IDs in `~/.cache/zemterm/groups/` on the client.
+Without that record it can recognize a group by its saved tab names and their order
+if at least one tab is named and there is only one possible match.
 
 - **Closing the window** detaches it; the tabs go on on the host. Closing a tab (Ctrl+Shift+W) or
   ending its shell removes it there too. Right click on the tab bar → "Close Window and End Its
